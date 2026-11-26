@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Build files
+dist/
+build/
+
+# Database
+Backend/prisma/*.db
+Backend/prisma/*.db-journal
+
+# Generated uploaded documents
+Backend/uploads/
