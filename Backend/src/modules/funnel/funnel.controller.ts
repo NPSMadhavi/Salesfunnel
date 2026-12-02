@@ -12,7 +12,7 @@ const WORKFLOW_STAGES = [
   { key: 'SALES_APPROVAL', name: 'Sales Operations Review & Approval', role: 'SALES_OPERATIONS' },
   { key: 'INVOICE', name: 'Finance – Invoice Generation', role: 'FINANCE' },
   { key: 'PAYMENT_VERIFICATION', name: 'Finance – Payment Verification', role: 'FINANCE' },
-  { key: 'INVENTORY_PROCUREMENT', name: 'Inventory & Procurement', role: 'LOGISTICS' },
+  { key: 'INVENTORY_PROCUREMENT', name: 'Inventory & Internal Replenishment / Transfer', role: 'LOGISTICS' },
   { key: 'SHIPMENT', name: 'Logistics & Shipment', role: 'LOGISTICS' },
   { key: 'DELIVERY', name: 'Delivery & Proof of Delivery', role: 'LOGISTICS' },
   { key: 'ORDER_CLOSURE', name: 'Order Closure', role: 'LOGISTICS' },
@@ -21,6 +21,9 @@ const WORKFLOW_STAGES = [
 
 export const getFunnelOverview = async (req: any, res: Response, next: NextFunction) => {
   try {
+    const isSalesEmp = req.user?.role === 'SALES_EMPLOYEE';
+    const orderWhere = isSalesEmp ? { createdById: req.user.id } : undefined;
+
     const [
       productsCount,
       customersCount,
@@ -37,10 +40,11 @@ export const getFunnelOverview = async (req: any, res: Response, next: NextFunct
     ] = await Promise.all([
       prisma.product.count({ where: { status: 'ACTIVE' } }),
       prisma.customer.count(),
-      prisma.lead.count(),
-      prisma.opportunity.count(),
-      prisma.quotation.count(),
+      prisma.lead.count(isSalesEmp ? { where: { assignedUserId: req.user.id } } : undefined),
+      prisma.opportunity.count(isSalesEmp ? { where: { assignedUserId: req.user.id } } : undefined),
+      prisma.quotation.count(isSalesEmp ? { where: { createdById: req.user.id } } : undefined),
       prisma.salesOrder.findMany({
+        where: orderWhere,
         include: {
           customer: { select: { id: true, companyName: true, customerNumber: true } },
           createdBy: { select: { id: true, name: true, email: true } },
@@ -102,7 +106,7 @@ export const getOrderWorkflowTimeline = async (req: any, res: Response, next: Ne
       include: {
         customer: true,
         createdBy: { select: { id: true, name: true, email: true, role: true } },
-        quotation: { include: { opportunity: { include: { lead: true } } } },
+        quotation: { include: { opportunity: { include: { sourceLead: true } } } },
         lines: { include: { product: true } },
         approvals: {
           include: { approver: { select: { id: true, name: true, role: true } } },
@@ -148,6 +152,30 @@ export const getOrderWorkflowTimeline = async (req: any, res: Response, next: Ne
       return 'PENDING';
     };
 
+    const latestApproval = order.approvals[order.approvals.length - 1];
+    const latestInvoice = order.invoices[0];
+    const latestPayment = latestInvoice?.payments?.[0];
+    const latestShipment = order.shipments[0];
+    const latestCommission = order.commissions[0];
+    const findStatusTime = (st: string) =>
+      order.statusHistory.find((h: any) => h.newStatus === st)?.createdAt || null;
+
+    const stageTimestamp = (idx: number, status: string) => {
+      if (status !== 'COMPLETED') return null;
+      if (idx <= 3) return order.quotation?.opportunity?.createdAt || order.createdAt;
+      if (idx === 4) return order.quotation?.createdAt || order.createdAt;
+      if (idx === 5) return findStatusTime('SUBMITTED') || order.createdAt;
+      if (idx === 6 || idx === 7) return latestApproval?.createdAt || findStatusTime('SALES_APPROVED');
+      if (idx === 8) return latestInvoice?.createdAt || findStatusTime('INVOICE_ISSUED');
+      if (idx === 9) return latestPayment?.paymentDate || findStatusTime('PAYMENT_VERIFIED');
+      if (idx === 10) return findStatusTime('RELEASED') || latestShipment?.createdAt;
+      if (idx === 11) return latestShipment?.dispatchDate || latestShipment?.createdAt || findStatusTime('FULFILLMENT');
+      if (idx === 12) return latestShipment?.actualDeliveryDate || findStatusTime('DELIVERED');
+      if (idx === 13) return findStatusTime('CLOSED') || order.updatedAt;
+      if (idx === 14) return latestCommission?.createdAt || findStatusTime('CLOSED');
+      return order.updatedAt;
+    };
+
     const timeline = WORKFLOW_STAGES.map((stage, idx) => {
       // Map 15 stages onto order lifecycle
       let status: 'COMPLETED' | 'IN_PROGRESS' | 'PENDING' | 'BLOCKED' | 'EXCEPTION' = 'PENDING';
@@ -159,8 +187,10 @@ export const getOrderWorkflowTimeline = async (req: any, res: Response, next: Ne
         status = stageStatus(2, 3);
       } else if (idx === 9) {
         status = stageStatus(3, 4);
-      } else if (idx === 10 || idx === 11) {
+      } else if (idx === 10) {
         status = stageStatus(4, 6);
+      } else if (idx === 11) {
+        status = stageStatus(5, 7);
       } else if (idx === 12) {
         status = stageStatus(6, 7);
       } else if (idx === 13) {
@@ -177,6 +207,8 @@ export const getOrderWorkflowTimeline = async (req: any, res: Response, next: Ne
       let pendingAction = 'No action required';
       if (status === 'IN_PROGRESS' || (idx === 5 && order.status === 'DRAFT')) {
         pendingAction = `Awaiting ${stage.role.replace('_', ' ')} action`;
+      } else if (status === 'EXCEPTION' || status === 'BLOCKED') {
+        pendingAction = latestApproval?.reason || `Order in ${order.status} exception state`;
       }
 
       return {
@@ -184,7 +216,7 @@ export const getOrderWorkflowTimeline = async (req: any, res: Response, next: Ne
         status,
         assignedRole: stage.role,
         assignedUser: stage.role === 'SALES_EMPLOYEE' ? order.createdBy?.name : stage.role,
-        completedAt: status === 'COMPLETED' ? order.updatedAt : null,
+        completedAt: stageTimestamp(idx, status),
         pendingAction,
         canAct,
       };

@@ -1,553 +1,714 @@
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import api from '../../services/api';
-import { PurchaseRequest, PurchaseOrder, Supplier, Warehouse } from '../../types';
+import { useAuth } from '../../context/AuthContext';
+import { Warehouse } from '../../types';
 import { StatusBadge, LoadingSpinner, EmptyState, Modal } from '../../components/common';
 import {
-  Building2,
+  ArrowLeftRight,
   Plus,
   CheckCircle2,
   PackageCheck,
   AlertCircle,
   X,
   Boxes,
-  ArrowRight,
   Truck,
-  ExternalLink,
+  Factory,
+  History,
 } from 'lucide-react';
 
 export const ProcurementPage: React.FC = () => {
+  const { user } = useAuth();
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = useState<'REQUESTS' | 'ORDERS' | 'SUPPLIERS'>('REQUESTS');
-  const [selectedPR, setSelectedPR] = useState<PurchaseRequest | null>(null);
-  const [supplierId, setSupplierId] = useState('');
-  const [targetWarehouseId, setTargetWarehouseId] = useState('');
-  const [unitPrice, setUnitPrice] = useState(200);
-  const [expectedDeliveryDate, setExpectedDeliveryDate] = useState('');
-  const [grnWarehouseMap, setGrnWarehouseMap] = useState<Record<string, string>>({});
+  const [activeTab, setActiveTab] = useState<'SHORTAGES' | 'REPLENISHMENTS' | 'TRANSFERS' | 'HISTORY'>('SHORTAGES');
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  // Replenishment Modal State
+  const [repModalOpen, setRepModalOpen] = useState(false);
+  const [repForm, setRepForm] = useState({
+    warehouseId: '',
+    productId: '',
+    purchaseRequestId: '',
+    orderId: '',
+    quantity: 100,
+    sourcePlant: 'Hexachem Central Manufacturing Plant',
+    notes: '',
+  });
+
+  // Transfer Modal State
+  const [trfModalOpen, setTrfModalOpen] = useState(false);
+  const [trfForm, setTrfForm] = useState({
+    sourceWarehouseId: '',
+    destinationWarehouseId: '',
+    productId: '',
+    orderId: '',
+    quantity: 100,
+    notes: '',
+  });
 
   const showToast = React.useCallback((type: 'success' | 'error', message: string) => {
     setToast({ type, message });
     setTimeout(() => setToast(null), 4000);
   }, []);
 
-  const { data: requests, isLoading: loadingReqs } = useQuery({
-    queryKey: ['purchase-requests'],
-    queryFn: async () => {
-      const res: any = await api.get('/procurement/requests');
-      return res.data as PurchaseRequest[];
-    },
+  const { data: shortages, isLoading: loadingShortages } = useQuery({
+    queryKey: ['replenishment-shortages'],
+    queryFn: async () => ((await api.get('/replenishment/shortages')) as any).data as any[],
   });
 
-  const { data: purchaseOrders, isLoading: loadingOrders } = useQuery({
-    queryKey: ['purchase-orders'],
-    queryFn: async () => {
-      const res: any = await api.get('/procurement/orders');
-      return res.data as any[];
-    },
+  const { data: replenishments, isLoading: loadingReps } = useQuery({
+    queryKey: ['replenishment-requests'],
+    queryFn: async () => ((await api.get('/replenishment/requests')) as any).data as any[],
   });
 
-  const { data: suppliers } = useQuery({
-    queryKey: ['suppliers'],
-    queryFn: async () => {
-      const res: any = await api.get('/procurement/suppliers');
-      return res.data as Supplier[];
-    },
+  const { data: transfers, isLoading: loadingTransfers } = useQuery({
+    queryKey: ['warehouse-transfers'],
+    queryFn: async () => ((await api.get('/replenishment/transfers')) as any).data as any[],
   });
 
   const { data: warehouses } = useQuery({
-    queryKey: ['warehouses'],
-    queryFn: async () => {
-      const res: any = await api.get('/inventory/warehouses');
-      return res.data as Warehouse[];
-    },
+    queryKey: ['warehouses-active'],
+    queryFn: async () => ((await api.get('/inventory/warehouses?activeOnly=true')) as any).data as Warehouse[],
   });
 
-  // Create PO mutation
-  const createPOMutation = useMutation({
-    mutationFn: async (payload: any) => {
-      const res: any = await api.post('/procurement/orders', payload);
-      return res;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['purchase-requests'] });
-      queryClient.invalidateQueries({ queryKey: ['purchase-orders'] });
-      queryClient.invalidateQueries({ queryKey: ['orders-awaiting-allocation'] });
-      setSelectedPR(null);
-      showToast('success', 'Purchase Order generated and approved successfully!');
-    },
-    onError: (err: any) => {
-      showToast('error', err?.response?.data?.message || err.message || 'Failed to create PO');
-    },
+  const { data: products } = useQuery({
+    queryKey: ['products-catalog'],
+    queryFn: async () => ((await api.get('/products')) as any).data as any[],
   });
 
-  // Goods receipt (GRN) mutation
-  const grnMutation = useMutation({
-    mutationFn: async ({ poId, warehouseId }: { poId: string; warehouseId: string }) => {
-      const res: any = await api.post('/procurement/grn', { purchaseOrderId: poId, warehouseId });
-      return res;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['purchase-orders'] });
-      queryClient.invalidateQueries({ queryKey: ['purchase-requests'] });
-      queryClient.invalidateQueries({ queryKey: ['inventory-overview'] });
-      queryClient.invalidateQueries({ queryKey: ['orders-awaiting-allocation'] });
-      queryClient.invalidateQueries({ queryKey: ['fulfillment-queue'] });
-      showToast('success', 'Goods Receipt Note (GRN) confirmed. Warehouse stock has been replenished and is ready for order allocation!');
-    },
-    onError: (err: any) => {
-      showToast('error', err?.response?.data?.message || err.message || 'Failed to record GRN');
-    },
-  });
-
-  const handlePOSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedPR || !supplierId) return;
-    createPOMutation.mutate({
-      purchaseRequestId: selectedPR.id,
-      supplierId,
-      productId: selectedPR.productId,
-      quantity: Number(selectedPR.shortageQuantity ?? selectedPR.requiredQuantity),
-      unitPrice: Number(unitPrice),
-      taxRate: 9,
-      expectedDeliveryDate: expectedDeliveryDate || undefined,
-    });
+  const invalidateAll = () => {
+    queryClient.invalidateQueries({ queryKey: ['replenishment-shortages'] });
+    queryClient.invalidateQueries({ queryKey: ['replenishment-requests'] });
+    queryClient.invalidateQueries({ queryKey: ['warehouse-transfers'] });
+    queryClient.invalidateQueries({ queryKey: ['inventory-overview'] });
+    queryClient.invalidateQueries({ queryKey: ['orders-awaiting-allocation'] });
+    queryClient.invalidateQueries({ queryKey: ['products'] });
+    queryClient.invalidateQueries({ queryKey: ['my-assigned-products'] });
   };
 
-  const handleOpenCreatePO = (pr: PurchaseRequest) => {
-    setSelectedPR(pr);
-    if (suppliers && suppliers.length > 0) setSupplierId(suppliers[0].id);
-    if (warehouses && warehouses.length > 0) setTargetWarehouseId(pr.warehouseId || warehouses[0].id);
-    setUnitPrice(Number(pr.product?.basePrice) || 200);
-  };
+  const createRepMutation = useMutation({
+    mutationFn: async (payload: any) => api.post('/replenishment/requests', payload),
+    onSuccess: (res: any) => {
+      invalidateAll();
+      setRepModalOpen(false);
+      showToast('success', res?.message || 'Internal replenishment request created');
+    },
+    onError: (err: any) => showToast('error', err?.response?.data?.message || err?.message || 'Failed to create replenishment'),
+  });
 
-  if (loadingReqs || loadingOrders) return <LoadingSpinner text="Loading procurement records..." />;
+  const approveRepMutation = useMutation({
+    mutationFn: async (id: string) => api.post(`/replenishment/requests/${id}/approve`, { decision: 'APPROVED' }),
+    onSuccess: () => {
+      invalidateAll();
+      showToast('success', 'Internal replenishment approved');
+    },
+    onError: (err: any) => showToast('error', err?.response?.data?.message || err?.message || 'Approval failed'),
+  });
 
-  const pendingRequestsCount = requests?.filter((r) => r.status === 'PENDING').length || 0;
+  const receiveRepMutation = useMutation({
+    mutationFn: async (id: string) => api.post(`/replenishment/requests/${id}/receive`, {}),
+    onSuccess: () => {
+      invalidateAll();
+      showToast('success', 'Stock received into warehouse inventory and ledger updated!');
+    },
+    onError: (err: any) => showToast('error', err?.response?.data?.message || err?.message || 'Receipt failed'),
+  });
+
+  const createTrfMutation = useMutation({
+    mutationFn: async (payload: any) => api.post('/replenishment/transfers', payload),
+    onSuccess: (res: any) => {
+      invalidateAll();
+      setTrfModalOpen(false);
+      showToast('success', res?.message || 'Inter-warehouse stock transfer created');
+    },
+    onError: (err: any) => showToast('error', err?.response?.data?.message || err?.message || 'Failed to create transfer'),
+  });
+
+  const approveTrfMutation = useMutation({
+    mutationFn: async ({ id, decision }: { id: string; decision: 'APPROVED' | 'REJECTED' }) =>
+      api.post(`/replenishment/transfers/${id}/approve`, { decision }),
+    onSuccess: () => {
+      invalidateAll();
+      showToast('success', 'Transfer approval status updated');
+    },
+    onError: (err: any) => showToast('error', err?.response?.data?.message || err?.message || 'Approval failed'),
+  });
+
+  const dispatchTrfMutation = useMutation({
+    mutationFn: async (id: string) => api.post(`/replenishment/transfers/${id}/dispatch`, {}),
+    onSuccess: () => {
+      invalidateAll();
+      showToast('success', 'Transfer dispatched! Source warehouse stock deducted.');
+    },
+    onError: (err: any) => showToast('error', err?.response?.data?.message || err?.message || 'Dispatch failed'),
+  });
+
+  const receiveTrfMutation = useMutation({
+    mutationFn: async (id: string) => api.post(`/replenishment/transfers/${id}/receive`, {}),
+    onSuccess: () => {
+      invalidateAll();
+      showToast('success', 'Transfer received! Destination warehouse stock updated.');
+    },
+    onError: (err: any) => showToast('error', err?.response?.data?.message || err?.message || 'Receipt failed'),
+  });
+
+  if (loadingShortages || loadingReps || loadingTransfers) {
+    return <LoadingSpinner text="Loading warehouse replenishment & transfers..." />;
+  }
+
+  const pendingShortages = (shortages || []).filter((s) => s.status !== 'FULFILLED').length;
+  const activeTransfers = (transfers || []).filter((t) => !['COMPLETED', 'REJECTED', 'CANCELLED'].includes(t.status));
+  const historyTransfers = (transfers || []).filter((t) => ['COMPLETED', 'REJECTED', 'CANCELLED'].includes(t.status));
 
   return (
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Procurement & Supplier Coordination</h1>
+          <h1 className="text-xl font-bold text-slate-900">Inventory Replenishment & Stock Transfers</h1>
           <p className="text-xs text-slate-500 mt-1">
-            Resolve stock shortages triggered by released orders, issue purchase orders, and receive raw materials into warehouse inventory.
+            Company-owned multi-warehouse stock replenishment, inter-warehouse transfers, and shortage resolution.
           </p>
         </div>
 
-        <div className="flex bg-slate-200 p-1 rounded-lg text-xs font-semibold">
+        <div className="flex flex-wrap gap-2">
           <button
-            onClick={() => setActiveTab('REQUESTS')}
-            className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 ${
-              activeTab === 'REQUESTS' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-            }`}
+            onClick={() => {
+              setRepForm({
+                warehouseId: warehouses?.[0]?.id || '',
+                productId: products?.[0]?.id || '',
+                purchaseRequestId: '',
+                orderId: '',
+                quantity: 100,
+                sourcePlant: 'Hexachem Central Manufacturing Plant',
+                notes: '',
+              });
+              setRepModalOpen(true);
+            }}
+            className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm"
           >
-            <span>Shortage Requests</span>
-            <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                pendingRequestsCount > 0 ? 'bg-rose-100 text-rose-700' : 'bg-slate-300 text-slate-700'
-              }`}
-            >
-              {requests?.length || 0}
-            </span>
+            <Factory className="w-3.5 h-3.5" />
+            <span>New Replenishment</span>
           </button>
           <button
-            onClick={() => setActiveTab('ORDERS')}
-            className={`px-3 py-1.5 rounded-md ${
-              activeTab === 'ORDERS' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-            }`}
+            onClick={() => {
+              setTrfForm({
+                sourceWarehouseId: warehouses?.[0]?.id || '',
+                destinationWarehouseId: warehouses?.[1]?.id || '',
+                productId: products?.[0]?.id || '',
+                orderId: '',
+                quantity: 50,
+                notes: '',
+              });
+              setTrfModalOpen(true);
+            }}
+            className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm"
           >
-            Purchase Orders ({purchaseOrders?.length || 0})
-          </button>
-          <button
-            onClick={() => setActiveTab('SUPPLIERS')}
-            className={`px-3 py-1.5 rounded-md ${
-              activeTab === 'SUPPLIERS' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-            }`}
-          >
-            Suppliers ({suppliers?.length || 0})
+            <ArrowLeftRight className="w-3.5 h-3.5" />
+            <span>New Warehouse Transfer</span>
           </button>
         </div>
       </div>
 
-      {/* SHORTAGE PURCHASE REQUESTS TAB */}
-      {activeTab === 'REQUESTS' && (
-        <div>
-          {requests?.length === 0 ? (
+      {/* Tabs */}
+      <div className="flex flex-wrap border-b border-slate-200 gap-4">
+        <button
+          onClick={() => setActiveTab('SHORTAGES')}
+          className={`pb-2.5 text-xs font-bold border-b-2 flex items-center gap-1.5 ${
+            activeTab === 'SHORTAGES' ? 'border-emerald-600 text-emerald-700' : 'border-transparent text-slate-500'
+          }`}
+        >
+          <span>Stock Shortages</span>
+          {pendingShortages > 0 && (
+            <span className="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[10px] font-bold">
+              {pendingShortages}
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={() => setActiveTab('REPLENISHMENTS')}
+          className={`pb-2.5 text-xs font-bold border-b-2 flex items-center gap-1.5 ${
+            activeTab === 'REPLENISHMENTS' ? 'border-emerald-600 text-emerald-700' : 'border-transparent text-slate-500'
+          }`}
+        >
+          <span>Replenishment Requests ({replenishments?.length || 0})</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('TRANSFERS')}
+          className={`pb-2.5 text-xs font-bold border-b-2 flex items-center gap-1.5 ${
+            activeTab === 'TRANSFERS' ? 'border-emerald-600 text-emerald-700' : 'border-transparent text-slate-500'
+          }`}
+        >
+          <span>Warehouse Transfers ({activeTransfers.length})</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('HISTORY')}
+          className={`pb-2.5 text-xs font-bold border-b-2 flex items-center gap-1.5 ${
+            activeTab === 'HISTORY' ? 'border-emerald-600 text-emerald-700' : 'border-transparent text-slate-500'
+          }`}
+        >
+          <History className="w-3.5 h-3.5" />
+          <span>Transfer History ({historyTransfers.length})</span>
+        </button>
+      </div>
+
+      {/* 1. STOCK SHORTAGES TAB */}
+      {activeTab === 'SHORTAGES' && (
+        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-x-auto">
+          {!shortages || shortages.length === 0 ? (
             <EmptyState
-              title="No Shortages Detected"
-              description="Inventory across all warehouse locations is sufficient to fulfill released orders."
+              title="No Stock Shortages"
+              description="All released sales orders have sufficient stock across active company warehouses."
             />
           ) : (
-            <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-              <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-700">
-                  Active Shortage Requests ({requests?.length})
-                </span>
-                <span className="text-[11px] text-slate-500">
-                  Triggered automatically when sales orders are released with insufficient inventory
-                </span>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs whitespace-nowrap">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-semibold">
-                    <tr>
-                      <th className="py-3 px-4">Sales Order</th>
-                      <th className="py-3 px-4">Customer</th>
-                      <th className="py-3 px-4">Product Name & SKU</th>
-                      <th className="py-3 px-4 text-center">Required Qty</th>
-                      <th className="py-3 px-4 text-center">Available Qty</th>
-                      <th className="py-3 px-4 text-center">Shortage Qty</th>
-                      <th className="py-3 px-4">Warehouse</th>
-                      <th className="py-3 px-4">Status</th>
-                      <th className="py-3 px-4 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {requests?.map((pr) => {
-                      const orderNum = pr.orderNumber || pr.order?.orderNumber || 'N/A';
-                      const custName = pr.customerName || pr.order?.customer?.companyName || 'N/A';
-                      const prodName = pr.productName || pr.product?.name || 'N/A';
-                      const sku = pr.sku || pr.product?.sku || 'N/A';
-                      const uom = pr.uom || pr.product?.uom || 'KG';
-                      const orderQty = pr.orderQuantity ?? pr.requiredQuantity;
-                      const availQty = pr.availableQuantity ?? 0;
-                      const shortageQty = pr.shortageQuantity ?? pr.requiredQuantity;
-                      const whDisplay = pr.warehouseCode
-                        ? `${pr.warehouseCode} - ${pr.warehouseName || ''}`
-                        : pr.warehouseName || 'WH-DEL-01 (Northern Regional DC)';
-
-                      return (
-                        <tr key={pr.id} className="hover:bg-slate-50/50 transition-colors">
-                          <td className="py-3 px-4">
-                            <span className="font-bold font-mono text-slate-900 block">{orderNum}</span>
-                            <span className="text-[10px] text-slate-400 font-mono">{pr.requestNumber}</span>
-                          </td>
-                          <td className="py-3 px-4 font-semibold text-slate-800">{custName}</td>
-                          <td className="py-3 px-4">
-                            <p className="font-semibold text-slate-900">{prodName}</p>
-                            <span className="text-[10px] text-emerald-700 font-mono bg-emerald-50 px-1 py-0.5 rounded border border-emerald-200">
-                              SKU: {sku}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-center font-bold text-slate-900">
-                            {orderQty} {uom}
-                          </td>
-                          <td className="py-3 px-4 text-center">
-                            <span
-                              className={`font-bold px-2 py-0.5 rounded ${
-                                availQty > 0
-                                  ? 'text-emerald-700 bg-emerald-50'
-                                  : 'text-rose-700 bg-rose-50'
-                              }`}
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-semibold">
+                <tr>
+                  <th className="py-3 px-4">Request / Order</th>
+                  <th className="py-3 px-4">Product</th>
+                  <th className="py-3 px-4">Required vs Total Stock</th>
+                  <th className="py-3 px-4">Other Warehouse Stock</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Resolution</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {shortages.map((pr) => (
+                  <tr key={pr.id} className="hover:bg-slate-50/50">
+                    <td className="py-3 px-4">
+                      <p className="font-mono font-bold text-slate-900">{pr.requestNumber}</p>
+                      <p className="text-[10px] text-slate-500">
+                        Order: {pr.orderNumber || 'Manual'} • {pr.customerName || 'Internal'}
+                      </p>
+                    </td>
+                    <td className="py-3 px-4">
+                      <p className="font-semibold text-slate-900">{pr.productName}</p>
+                      <p className="text-[10px] text-slate-500 font-mono">{pr.sku}</p>
+                    </td>
+                    <td className="py-3 px-4">
+                      <span className="font-bold text-slate-900">
+                        {Number(pr.requiredQuantity)} {pr.uom}
+                      </span>{' '}
+                      / <span className="text-slate-600">Avail: {Number(pr.availableStock)} {pr.uom}</span>
+                    </td>
+                    <td className="py-3 px-4">
+                      {pr.transferSources?.length > 0 ? (
+                        <div className="space-y-0.5 text-[11px] text-emerald-700">
+                          {pr.transferSources.map((src: any) => (
+                            <div key={src.warehouseId}>
+                              {src.warehouseCode}: <strong>{src.availableQuantity} {pr.uom}</strong>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">No surplus in other warehouses</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      <StatusBadge status={pr.status} />
+                    </td>
+                    <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                      {pr.status !== 'FULFILLED' && (
+                        <>
+                          {pr.transferSources?.length > 0 && (
+                            <button
+                              onClick={() => {
+                                const src = pr.transferSources[0];
+                                const dest = warehouses?.find((w) => w.id !== src.warehouseId) || warehouses?.[0];
+                                setTrfForm({
+                                  sourceWarehouseId: src.warehouseId,
+                                  destinationWarehouseId: dest?.id || '',
+                                  productId: pr.productId,
+                                  orderId: pr.orderId || '',
+                                  quantity: Math.min(Number(pr.requiredQuantity), src.availableQuantity),
+                                  notes: `Transfer for ${pr.requestNumber}`,
+                                });
+                                setTrfModalOpen(true);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold"
                             >
-                              {availQty} {uom}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-center">
-                            <span className="font-bold text-rose-700 bg-rose-100 px-2.5 py-1 rounded-full text-xs">
-                              {shortageQty} {uom}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-slate-600 font-medium">
-                            <div className="flex items-center gap-1">
-                              <Boxes className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                              <span className="truncate max-w-[200px]" title={whDisplay}>
-                                {whDisplay}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="py-3 px-4">
-                            <StatusBadge status={pr.status} />
-                          </td>
-                          <td className="py-3 px-4 text-right">
-                            {pr.status === 'PENDING' && (
-                              <button
-                                onClick={() => handleOpenCreatePO(pr)}
-                                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors"
-                              >
-                                Create PO →
-                              </button>
-                            )}
-                            {pr.status === 'PO_CREATED' && (
-                              <button
-                                onClick={() => setActiveTab('ORDERS')}
-                                className="px-2.5 py-1 rounded bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 text-xs font-semibold inline-flex items-center gap-1"
-                              >
-                                <span>View PO</span>
-                                <ExternalLink className="w-3 h-3" />
-                              </button>
-                            )}
-                            {pr.status === 'FULFILLED' && (
-                              <span className="text-xs font-bold text-emerald-700 flex items-center justify-end gap-1">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>Fulfilled</span>
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* PURCHASE ORDERS TAB */}
-      {activeTab === 'ORDERS' && (
-        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-          <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
-            <span className="font-semibold text-slate-700">
-              Purchase Orders ({purchaseOrders?.length || 0})
-            </span>
-            <span className="text-[11px] text-slate-500">
-              Manage supplier orders and confirm Goods Receipt Notes (GRN) to inward physical stock
-            </span>
-          </div>
-          {purchaseOrders?.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-500">
-              <Truck className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-              <p className="font-semibold text-slate-600">No Purchase Orders Created</p>
-              <p className="text-slate-400 mt-0.5">
-                Go to the Shortage Requests tab to generate purchase orders for pending order shortages.
-              </p>
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs whitespace-nowrap">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-semibold">
-                  <tr>
-                    <th className="py-3 px-4">PO Number</th>
-                    <th className="py-3 px-4">Linked Sales Order</th>
-                    <th className="py-3 px-4">Supplier</th>
-                    <th className="py-3 px-4">Product Line</th>
-                    <th className="py-3 px-4">Total Amount</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Warehouse Receipt (GRN)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {purchaseOrders?.map((po: any) => {
-                    const line = po.lines?.[0];
-                    const linkedOrderNum = po.purchaseRequest?.order?.orderNumber || 'N/A';
-                    const linkedCust = po.purchaseRequest?.order?.customer?.companyName || '';
-                    const defaultWhId = grnWarehouseMap[po.id] || warehouses?.[0]?.id || '';
-
-                    return (
-                      <tr key={po.id} className="hover:bg-slate-50/50 transition-colors">
-                        <td className="py-3 px-4 font-bold font-mono text-slate-900">{po.poNumber}</td>
-                        <td className="py-3 px-4">
-                          <span className="font-bold font-mono text-indigo-700 block">{linkedOrderNum}</span>
-                          {linkedCust && <span className="text-[10px] text-slate-500">{linkedCust}</span>}
-                        </td>
-                        <td className="py-3 px-4 font-semibold text-slate-800">
-                          {po.supplier?.supplierName}
-                        </td>
-                        <td className="py-3 px-4">
-                          <p className="font-semibold text-slate-900">{line?.product?.name || 'Chemical Product'}</p>
-                          <p className="text-[10px] text-slate-500">
-                            Qty: <strong className="text-slate-800">{line?.quantity} {line?.product?.uom || 'KG'}</strong>
-                            {line?.receivedQuantity > 0 && (
-                              <span className="ml-1 text-emerald-600 font-semibold">
-                                (Received: {line.receivedQuantity})
-                              </span>
-                            )}
-                          </p>
-                        </td>
-                        <td className="py-3 px-4 font-bold text-slate-900">
-                          SGD {Number(po.totalAmount).toLocaleString()}
-                        </td>
-                        <td className="py-3 px-4">
-                          <StatusBadge status={po.status} />
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          {po.status !== 'FULLY_RECEIVED' ? (
-                            <div className="inline-flex items-center gap-2">
-                              <select
-                                value={defaultWhId}
-                                onChange={(e) =>
-                                  setGrnWarehouseMap({ ...grnWarehouseMap, [po.id]: e.target.value })
-                                }
-                                className="text-xs p-1.5 rounded-lg border border-slate-300 bg-white"
-                              >
-                                {warehouses?.map((wh) => (
-                                  <option key={wh.id} value={wh.id}>
-                                    {wh.code} ({wh.name.split(' ')[0]})
-                                  </option>
-                                ))}
-                              </select>
-                              <button
-                                onClick={() => {
-                                  const targetWh = defaultWhId || warehouses?.[0]?.id;
-                                  if (targetWh) {
-                                    grnMutation.mutate({ poId: po.id, warehouseId: targetWh });
-                                  } else {
-                                    showToast('error', 'Please select a receiving warehouse');
-                                  }
-                                }}
-                                disabled={grnMutation.isPending}
-                                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1 shadow-sm disabled:opacity-50"
-                              >
-                                <PackageCheck className="w-3.5 h-3.5" />
-                                <span>Confirm GRN Receipt</span>
-                              </button>
-                            </div>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-xs text-emerald-700 font-bold bg-emerald-50 px-2.5 py-1 rounded-lg border border-emerald-200">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>Stock Inwarded & Available</span>
-                            </span>
+                              Transfer Stock
+                            </button>
                           )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                          <button
+                            onClick={() => {
+                              setRepForm({
+                                warehouseId: warehouses?.[0]?.id || '',
+                                productId: pr.productId,
+                                purchaseRequestId: pr.id,
+                                orderId: pr.orderId || '',
+                                quantity: Number(pr.shortageQuantity || pr.requiredQuantity),
+                                sourcePlant: 'Hexachem Central Manufacturing Plant',
+                                notes: `Internal replenishment for ${pr.requestNumber}`,
+                              });
+                              setRepModalOpen(true);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                          >
+                            Request Replenishment
+                          </button>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           )}
         </div>
       )}
 
-      {/* SUPPLIERS TAB */}
-      {activeTab === 'SUPPLIERS' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {suppliers?.map((sup) => (
-            <div key={sup.id} className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm text-xs space-y-2">
-              <div className="flex justify-between items-start">
-                <div>
-                  <span className="text-[10px] font-mono text-slate-400 font-bold">{sup.supplierCode}</span>
-                  <h3 className="text-sm font-bold text-slate-900">{sup.supplierName}</h3>
-                </div>
-                <StatusBadge status={sup.status} />
-              </div>
-              <p className="text-slate-600">Contact: {sup.contactPerson} • {sup.phone}</p>
-              <p className="text-slate-500">Supplies: {sup.suppliedProducts}</p>
-              <p className="text-[10px] text-slate-400">UEN / GST: {sup.gstin}</p>
-            </div>
-          ))}
+      {/* 2. REPLENISHMENT REQUESTS TAB */}
+      {activeTab === 'REPLENISHMENTS' && (
+        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-x-auto">
+          {!replenishments || replenishments.length === 0 ? (
+            <EmptyState
+              title="No Internal Replenishment Requests"
+              description="Create an internal replenishment request to replenish warehouse stock from Hexachem production."
+            />
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-semibold">
+                <tr>
+                  <th className="py-3 px-4">Replenishment No</th>
+                  <th className="py-3 px-4">Target Warehouse</th>
+                  <th className="py-3 px-4">Product & Qty</th>
+                  <th className="py-3 px-4">Source Plant</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {replenishments.map((r) => (
+                  <tr key={r.id} className="hover:bg-slate-50/50">
+                    <td className="py-3 px-4 font-mono font-bold text-slate-900">{r.replenishmentNumber}</td>
+                    <td className="py-3 px-4">
+                      <p className="font-semibold text-slate-800">{r.warehouse?.name}</p>
+                      <p className="text-[10px] text-slate-500 font-mono">{r.warehouse?.code}</p>
+                    </td>
+                    <td className="py-3 px-4">
+                      <p className="font-semibold text-slate-900">{r.product?.name}</p>
+                      <p className="text-[10px] text-slate-500">
+                        {Number(r.quantity)} {r.product?.uom || 'KG'}
+                      </p>
+                    </td>
+                    <td className="py-3 px-4 text-slate-600">{r.sourcePlant}</td>
+                    <td className="py-3 px-4">
+                      <StatusBadge status={r.status} />
+                    </td>
+                    <td className="py-3 px-4 text-right space-x-2">
+                      {r.status === 'PENDING' && user?.role === 'SUPER_ADMIN' && (
+                        <button
+                          onClick={() => approveRepMutation.mutate(r.id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold"
+                        >
+                          Approve
+                        </button>
+                      )}
+                      {r.status !== 'RECEIVED' && r.status !== 'CANCELLED' && (
+                        <button
+                          onClick={() => receiveRepMutation.mutate(r.id)}
+                          disabled={receiveRepMutation.isPending}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold inline-flex items-center gap-1"
+                        >
+                          <PackageCheck className="w-3.5 h-3.5" />
+                          <span>Confirm Receipt</span>
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       )}
 
-      {/* Create PO Modal */}
-      <Modal
-        isOpen={!!selectedPR}
-        onClose={() => setSelectedPR(null)}
-        title={`Generate Purchase Order for ${selectedPR?.productName || selectedPR?.product?.name || 'Chemical'}`}
-      >
-        <form onSubmit={handlePOSubmit} className="space-y-4 text-xs">
-          {/* Linked Order & Product Summary Card */}
-          <div className="bg-slate-50 border border-slate-200 p-3 rounded-lg space-y-1">
-            <div className="flex justify-between items-center text-[11px]">
-              <span className="text-slate-500 font-medium">Linked Sales Order:</span>
-              <span className="font-mono font-bold text-slate-800">
-                {selectedPR?.orderNumber || selectedPR?.order?.orderNumber}
-              </span>
-            </div>
-            <div className="flex justify-between items-center text-[11px]">
-              <span className="text-slate-500 font-medium">Customer:</span>
-              <span className="font-semibold text-slate-800">
-                {selectedPR?.customerName || selectedPR?.order?.customer?.companyName}
-              </span>
-            </div>
-            <div className="flex justify-between items-center text-[11px]">
-              <span className="text-slate-500 font-medium">Product / SKU:</span>
-              <span className="font-semibold text-slate-800">
-                {selectedPR?.productName || selectedPR?.product?.name} ({selectedPR?.sku || selectedPR?.product?.sku})
-              </span>
-            </div>
-            <div className="flex justify-between items-center text-[11px] pt-1 border-t border-slate-200">
-              <span className="text-rose-600 font-bold">Shortage Quantity:</span>
-              <span className="font-bold text-rose-700 bg-rose-100 px-2 py-0.5 rounded text-xs">
-                {selectedPR?.shortageQuantity ?? selectedPR?.requiredQuantity} {selectedPR?.uom || selectedPR?.product?.uom || 'KG'}
-              </span>
-            </div>
-          </div>
+      {/* 3. WAREHOUSE TRANSFERS TAB */}
+      {activeTab === 'TRANSFERS' && (
+        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-x-auto">
+          {activeTransfers.length === 0 ? (
+            <EmptyState
+              title="No Active Warehouse Transfers"
+              description="Initiate an inter-warehouse transfer to balance stock across active Hexachem warehouses."
+            />
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-semibold">
+                <tr>
+                  <th className="py-3 px-4">Transfer No</th>
+                  <th className="py-3 px-4">Source → Destination</th>
+                  <th className="py-3 px-4">Product & Qty</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {activeTransfers.map((t) => (
+                  <tr key={t.id} className="hover:bg-slate-50/50">
+                    <td className="py-3 px-4 font-mono font-bold text-slate-900">{t.transferNumber}</td>
+                    <td className="py-3 px-4">
+                      <span className="font-semibold text-slate-800">{t.sourceWarehouse?.code}</span>
+                      <span className="mx-1.5 text-slate-400">→</span>
+                      <span className="font-semibold text-emerald-700">{t.destinationWarehouse?.code}</span>
+                    </td>
+                    <td className="py-3 px-4">
+                      <p className="font-semibold text-slate-900">{t.product?.name}</p>
+                      <p className="text-[10px] text-slate-500">
+                        {Number(t.quantity)} {t.product?.uom || 'KG'}
+                      </p>
+                    </td>
+                    <td className="py-3 px-4">
+                      <StatusBadge status={t.status} />
+                    </td>
+                    <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                      {t.status === 'PENDING_APPROVAL' && user?.role === 'SUPER_ADMIN' && (
+                        <>
+                          <button
+                            onClick={() => approveTrfMutation.mutate({ id: t.id, decision: 'APPROVED' })}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            onClick={() => approveTrfMutation.mutate({ id: t.id, decision: 'REJECTED' })}
+                            className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold"
+                          >
+                            Reject
+                          </button>
+                        </>
+                      )}
+                      {t.status === 'APPROVED' && (
+                        <button
+                          onClick={() => dispatchTrfMutation.mutate(t.id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold inline-flex items-center gap-1"
+                        >
+                          <Truck className="w-3.5 h-3.5" />
+                          <span>Dispatch</span>
+                        </button>
+                      )}
+                      {(t.status === 'IN_TRANSIT' || t.status === 'PARTIALLY_RECEIVED') && (
+                        <button
+                          onClick={() => receiveTrfMutation.mutate(t.id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold inline-flex items-center gap-1"
+                        >
+                          <PackageCheck className="w-3.5 h-3.5" />
+                          <span>Confirm Receipt</span>
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
 
+      {/* 4. TRANSFER HISTORY TAB */}
+      {activeTab === 'HISTORY' && (
+        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-x-auto">
+          {historyTransfers.length === 0 ? (
+            <EmptyState title="No Completed Transfers" description="Completed or cancelled warehouse transfers will appear here." />
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-semibold">
+                <tr>
+                  <th className="py-3 px-4">Transfer No</th>
+                  <th className="py-3 px-4">Route</th>
+                  <th className="py-3 px-4">Product & Received Qty</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4">Updated</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {historyTransfers.map((t) => (
+                  <tr key={t.id}>
+                    <td className="py-3 px-4 font-mono font-bold text-slate-900">{t.transferNumber}</td>
+                    <td className="py-3 px-4">
+                      {t.sourceWarehouse?.code} → {t.destinationWarehouse?.code}
+                    </td>
+                    <td className="py-3 px-4">
+                      {t.product?.name} ({Number(t.receivedQuantity)} / {Number(t.quantity)} {t.product?.uom || 'KG'})
+                    </td>
+                    <td className="py-3 px-4">
+                      <StatusBadge status={t.status} />
+                    </td>
+                    <td className="py-3 px-4 text-slate-500">{new Date(t.updatedAt).toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {/* Create Internal Replenishment Modal */}
+      <Modal isOpen={repModalOpen} onClose={() => setRepModalOpen(false)} title="Create Internal Stock Replenishment">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            createRepMutation.mutate(repForm);
+          }}
+          className="space-y-4 text-xs"
+        >
           <div>
-            <label className="block text-xs font-semibold text-slate-700">Approved Chemical Supplier *</label>
+            <label className="font-semibold text-slate-700">Target Warehouse *</label>
             <select
               required
-              value={supplierId}
-              onChange={(e) => setSupplierId(e.target.value)}
-              className="mt-1 w-full text-xs p-2.5 rounded-lg border border-slate-300 focus:outline-none focus:border-emerald-500"
+              value={repForm.warehouseId}
+              onChange={(e) => setRepForm({ ...repForm, warehouseId: e.target.value })}
+              className="mt-1 w-full p-2.5 rounded-lg border border-slate-300 bg-white"
             >
-              {suppliers?.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.supplierName} ({s.supplierCode})
+              <option value="" disabled>
+                Select active warehouse...
+              </option>
+              {warehouses?.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name} ({w.code})
                 </option>
               ))}
             </select>
           </div>
-
+          <div>
+            <label className="font-semibold text-slate-700">Product *</label>
+            <select
+              required
+              value={repForm.productId}
+              onChange={(e) => setRepForm({ ...repForm, productId: e.target.value })}
+              className="mt-1 w-full p-2.5 rounded-lg border border-slate-300 bg-white"
+            >
+              {products?.map((p: any) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.sku})
+                </option>
+              ))}
+            </select>
+          </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-slate-700">Order Quantity</label>
-              <input
-                type="text"
-                disabled
-                value={`${selectedPR?.shortageQuantity ?? selectedPR?.requiredQuantity} ${selectedPR?.uom || selectedPR?.product?.uom || 'KG'}`}
-                className="mt-1 w-full text-xs p-2.5 rounded-lg border border-slate-200 bg-slate-100 font-bold text-slate-800"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700">Supplier Unit Price (SGD) *</label>
+              <label className="font-semibold text-slate-700">Quantity *</label>
               <input
                 type="number"
-                required
                 min="1"
-                value={unitPrice}
-                onChange={(e) => setUnitPrice(Number(e.target.value))}
-                className="mt-1 w-full text-xs p-2.5 rounded-lg border border-slate-300 focus:outline-none focus:border-emerald-500"
+                required
+                value={repForm.quantity}
+                onChange={(e) => setRepForm({ ...repForm, quantity: Number(e.target.value) })}
+                className="mt-1 w-full p-2.5 rounded-lg border border-slate-300"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-slate-700">Source Plant</label>
+              <input
+                value={repForm.sourcePlant}
+                onChange={(e) => setRepForm({ ...repForm, sourcePlant: e.target.value })}
+                className="mt-1 w-full p-2.5 rounded-lg border border-slate-300"
               />
             </div>
           </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-slate-700">Expected Delivery Date</label>
-            <input
-              type="date"
-              value={expectedDeliveryDate}
-              onChange={(e) => setExpectedDeliveryDate(e.target.value)}
-              className="mt-1 w-full text-xs p-2.5 rounded-lg border border-slate-300 focus:outline-none focus:border-emerald-500"
-            />
-          </div>
-
-          <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-2.5 text-[11px] text-emerald-800 flex justify-between items-center">
-            <span>Estimated Total (incl. 9% Singapore GST):</span>
-            <span className="font-bold text-xs">
-              SGD {((Number(selectedPR?.shortageQuantity ?? selectedPR?.requiredQuantity) || 1) * unitPrice * 1.09).toLocaleString('en-SG', { maximumFractionDigits: 2 })}
-            </span>
-          </div>
-
-          <div className="pt-3 border-t border-slate-100 flex justify-end space-x-2">
-            <button
-              type="button"
-              onClick={() => setSelectedPR(null)}
-              className="px-4 py-2 border border-slate-200 text-xs font-semibold rounded-lg text-slate-600 hover:bg-slate-50"
-            >
+          <div className="pt-3 border-t border-slate-100 flex justify-end gap-2">
+            <button type="button" onClick={() => setRepModalOpen(false)} className="px-4 py-2 rounded-lg border border-slate-200">
               Cancel
             </button>
-            <button
-              type="submit"
-              disabled={createPOMutation.isPending}
-              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg transition-colors shadow-sm disabled:opacity-50"
-            >
-              {createPOMutation.isPending ? 'Generating...' : 'Issue Purchase Order'}
+            <button type="submit" disabled={createRepMutation.isPending} className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-semibold">
+              Submit Replenishment
             </button>
           </div>
         </form>
       </Modal>
 
-      {/* Toast Notification */}
+      {/* Create Inter-Warehouse Transfer Modal */}
+      <Modal isOpen={trfModalOpen} onClose={() => setTrfModalOpen(false)} title="Create Inter-Warehouse Stock Transfer">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            createTrfMutation.mutate(trfForm);
+          }}
+          className="space-y-4 text-xs"
+        >
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="font-semibold text-slate-700">Source Warehouse *</label>
+              <select
+                required
+                value={trfForm.sourceWarehouseId}
+                onChange={(e) => setTrfForm({ ...trfForm, sourceWarehouseId: e.target.value })}
+                className="mt-1 w-full p-2.5 rounded-lg border border-slate-300 bg-white"
+              >
+                <option value="" disabled>
+                  Select source...
+                </option>
+                {warehouses?.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name} ({w.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="font-semibold text-slate-700">Destination Warehouse *</label>
+              <select
+                required
+                value={trfForm.destinationWarehouseId}
+                onChange={(e) => setTrfForm({ ...trfForm, destinationWarehouseId: e.target.value })}
+                className="mt-1 w-full p-2.5 rounded-lg border border-slate-300 bg-white"
+              >
+                <option value="" disabled>
+                  Select destination...
+                </option>
+                {warehouses?.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name} ({w.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="font-semibold text-slate-700">Product *</label>
+              <select
+                required
+                value={trfForm.productId}
+                onChange={(e) => setTrfForm({ ...trfForm, productId: e.target.value })}
+                className="mt-1 w-full p-2.5 rounded-lg border border-slate-300 bg-white"
+              >
+                {products?.map((p: any) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.sku})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="font-semibold text-slate-700">Transfer Quantity *</label>
+              <input
+                type="number"
+                min="1"
+                required
+                value={trfForm.quantity}
+                onChange={(e) => setTrfForm({ ...trfForm, quantity: Number(e.target.value) })}
+                className="mt-1 w-full p-2.5 rounded-lg border border-slate-300"
+              />
+            </div>
+          </div>
+          <div className="pt-3 border-t border-slate-100 flex justify-end gap-2">
+            <button type="button" onClick={() => setTrfModalOpen(false)} className="px-4 py-2 rounded-lg border border-slate-200">
+              Cancel
+            </button>
+            <button type="submit" disabled={createTrfMutation.isPending} className="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold">
+              Create Transfer Request
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Toast */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-start gap-3 bg-white rounded-xl shadow-2xl border border-slate-200/80 p-4 min-w-[320px] max-w-sm animate-in slide-in-from-bottom-3 fade-in duration-200">
+        <div className="fixed bottom-5 right-5 z-50 flex items-start gap-3 bg-white rounded-xl shadow-2xl border border-slate-200/80 p-4 min-w-[320px] max-w-sm">
           <div className={`p-1.5 rounded-lg shrink-0 ${toast.type === 'success' ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'}`}>
             {toast.type === 'success' ? <CheckCircle2 className="w-5 h-5" /> : <AlertCircle className="w-5 h-5" />}
           </div>
@@ -555,7 +716,7 @@ export const ProcurementPage: React.FC = () => {
             <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider">{toast.type === 'success' ? 'Success' : 'Error'}</h4>
             <p className="text-sm font-medium text-slate-600 mt-0.5">{toast.message}</p>
           </div>
-          <button type="button" onClick={() => setToast(null)} className="text-slate-400 hover:text-slate-600 p-1 rounded-md hover:bg-slate-100 transition-colors">
+          <button type="button" onClick={() => setToast(null)} className="text-slate-400 hover:text-slate-600 p-1 rounded-md hover:bg-slate-100">
             <X className="w-4 h-4" />
           </button>
         </div>

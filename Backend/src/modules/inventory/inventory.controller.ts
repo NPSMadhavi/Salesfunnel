@@ -2,12 +2,23 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 import prisma from '../../prisma/client';
 import { logAuditEvent } from '../../middleware/auditLogger';
+import {
+  PRIMARY_DISPATCH_WAREHOUSE_CODE,
+  calculateWarehouseStockStatus,
+  emitRealtimeNotifications,
+  notifyAdminsOnStockTransition,
+  syncProductStockIndicator,
+} from '../../services/inventoryGovernanceService';
 
 export const getInventoryOverview = async (req: Request, res: Response): Promise<any> => {
   const { warehouseId, search } = req.query;
   const where: any = {};
 
-  if (warehouseId) where.warehouseId = String(warehouseId);
+  if (warehouseId) {
+    where.warehouseId = String(warehouseId);
+  } else {
+    where.warehouse = { code: PRIMARY_DISPATCH_WAREHOUSE_CODE };
+  }
   if (search) {
     where.product = {
       OR: [
@@ -30,8 +41,16 @@ export const getInventoryOverview = async (req: Request, res: Response): Promise
 };
 
 export const getWarehouses = async (req: Request, res: Response): Promise<any> => {
+  const activeOnly = req.query.activeOnly === 'true';
+  const forDispatch = req.query.forDispatch === 'true';
+  const where =
+    activeOnly || forDispatch
+      ? { isActive: true, code: PRIMARY_DISPATCH_WAREHOUSE_CODE }
+      : undefined;
   const warehouses = await prisma.warehouse.findMany({
+    where,
     include: { _count: { select: { inventories: true, shipments: true } } },
+    orderBy: { name: 'asc' },
   });
   return res.json({ success: true, data: warehouses });
 };
@@ -99,7 +118,7 @@ export const getOrdersAwaitingAllocation = async (req: Request, res: Response): 
  * If available stock is less than required, calculates shortage and triggers Purchase Request!
  */
 export const checkAndReserveStock = async (req: Request, res: Response): Promise<any> => {
-  const { orderId, warehouseId } = req.body;
+  const { orderId, warehouseId: requestedWarehouseId } = req.body;
 
   const order = await prisma.salesOrder.findUnique({
     where: { id: orderId },
@@ -108,11 +127,21 @@ export const checkAndReserveStock = async (req: Request, res: Response): Promise
 
   if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-  const warehouse = await prisma.warehouse.findUnique({ where: { id: warehouseId } });
+  const warehouse = requestedWarehouseId
+    ? await prisma.warehouse.findUnique({ where: { id: requestedWarehouseId } })
+    : await prisma.warehouse.findUnique({ where: { code: PRIMARY_DISPATCH_WAREHOUSE_CODE } });
   if (!warehouse) return res.status(404).json({ success: false, message: 'Warehouse not found' });
+  const warehouseId = warehouse.id;
+  if (!warehouse.isActive || warehouse.code !== PRIMARY_DISPATCH_WAREHOUSE_CODE) {
+    return res.status(400).json({
+      success: false,
+      message: `Warehouse '${warehouse.name}' (${warehouse.code}) is not authorized for dispatching. Only ${PRIMARY_DISPATCH_WAREHOUSE_CODE} is eligible.`,
+    });
+  }
 
   const results: any[] = [];
   let hasShortage = false;
+  const pendingNotifications: any[] = [];
 
   for (const line of order.lines) {
     // ✅ Duplicate reservation guard – skip if an ACTIVE reservation already exists
@@ -185,18 +214,40 @@ export const checkAndReserveStock = async (req: Request, res: Response): Promise
         purchaseRequestId: prId,
       });
     } else {
-      // Sufficient stock: Reserve required quantity atomically
-      await prisma.$transaction(async (tx: any) => {
-        const newAvailable = available - required;
-        const newReserved = (inv ? Number(inv.reservedQuantity) : 0) + required;
+      // Sufficient stock: Reserve required quantity atomically with concurrency guard
+      const threshold =
+        line.product?.minStockLevel !== null && line.product?.minStockLevel !== undefined && Number(line.product.minStockLevel) > 0
+          ? Number(line.product.minStockLevel)
+          : line.product?.reorderLevel !== null && line.product?.reorderLevel !== undefined && Number(line.product.reorderLevel) > 0
+            ? Number(line.product.reorderLevel)
+            : null;
 
-        await tx.inventory.update({
-          where: { warehouseId_productId: { warehouseId, productId: line.productId } },
+      await prisma.$transaction(async (tx: any) => {
+        const updated = await tx.inventory.updateMany({
+          where: {
+            warehouseId,
+            productId: line.productId,
+            availableQuantity: { gte: required },
+          },
           data: {
-            availableQuantity: newAvailable,
-            reservedQuantity: newReserved,
+            availableQuantity: { decrement: required },
+            reservedQuantity: { increment: required },
           },
         });
+
+        if (updated.count === 0) {
+          throw Object.assign(
+            new Error(`Insufficient available stock for ${line.sku} in ${warehouse.code} during reservation.`),
+            { statusCode: 409 }
+          );
+        }
+
+        const refreshedInv = await tx.inventory.findUnique({
+          where: { warehouseId_productId: { warehouseId, productId: line.productId } },
+        });
+        const newAvailable = refreshedInv ? Number(refreshedInv.availableQuantity) : Math.max(0, available - required);
+        const previousStatus = calculateWarehouseStockStatus(available, threshold);
+        const newStatus = calculateWarehouseStockStatus(newAvailable, threshold);
 
         await tx.stockReservation.create({
           data: {
@@ -214,6 +265,8 @@ export const checkAndReserveStock = async (req: Request, res: Response): Promise
             productId: line.productId,
             movementType: 'RESERVATION',
             quantity: required,
+            previousQuantity: available,
+            newQuantity: newAvailable,
             referenceType: 'SALES_ORDER',
             referenceId: order.id,
             performedBy: req.user?.id || 'SYSTEM',
@@ -230,6 +283,17 @@ export const checkAndReserveStock = async (req: Request, res: Response): Promise
           },
           data: { status: 'FULFILLED' },
         });
+
+        await syncProductStockIndicator(tx, line.productId);
+
+        const alerts = await notifyAdminsOnStockTransition(tx, {
+          product: line.product,
+          warehouse,
+          previousStatus,
+          newStatus,
+          availableQuantity: newAvailable,
+        });
+        pendingNotifications.push(...alerts);
       });
 
       results.push({
@@ -241,6 +305,8 @@ export const checkAndReserveStock = async (req: Request, res: Response): Promise
       });
     }
   }
+
+  emitRealtimeNotifications(pendingNotifications);
 
   await logAuditEvent({
     userId: req.user?.id || 'SYSTEM',

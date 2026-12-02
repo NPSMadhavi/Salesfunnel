@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import prisma from '../../prisma/client';
 import { logAuditEvent } from '../../middleware/auditLogger';
+import { getRoleEffectiveAccess } from '../../services/rbacService';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'hexachem_super_secret_jwt_key_2026_secure';
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '24h';
@@ -78,6 +79,8 @@ export const login = async (req: Request, res: Response): Promise<any> => {
         userAgent: req.headers['user-agent'] as string,
       }).catch((err) => console.error('Audit log notice:', err));
 
+      const access = await getRoleEffectiveAccess(superAdminUser.role);
+
       return res.json({
         success: true,
         message: 'Login successful',
@@ -91,6 +94,8 @@ export const login = async (req: Request, res: Response): Promise<any> => {
           status: superAdminUser.status,
           territory: superAdminUser.territory,
           joiningDate: superAdminUser.joiningDate,
+          permissions: access.permissions,
+          modules: access.modules,
         },
       });
     }
@@ -149,6 +154,8 @@ export const login = async (req: Request, res: Response): Promise<any> => {
       userAgent: req.headers['user-agent'] as string,
     }).catch((err) => console.error('Audit log notice:', err));
 
+    const access = await getRoleEffectiveAccess(user.role);
+
     return res.json({
       success: true,
       message: 'Login successful',
@@ -162,6 +169,8 @@ export const login = async (req: Request, res: Response): Promise<any> => {
         status: user.status,
         territory: user.territory,
         joiningDate: user.joiningDate,
+        permissions: access.permissions,
+        modules: access.modules,
       },
     });
   } catch (err: any) {
@@ -195,7 +204,16 @@ export const getCurrentUser = async (req: Request, res: Response): Promise<any> 
     return res.status(404).json({ success: false, message: 'User not found' });
   }
 
-  return res.json({ success: true, user });
+  const access = await getRoleEffectiveAccess(user.role);
+
+  return res.json({
+    success: true,
+    user: {
+      ...user,
+      permissions: access.permissions,
+      modules: access.modules,
+    },
+  });
 };
 
 export const logout = async (req: Request, res: Response): Promise<any> => {

@@ -2,14 +2,39 @@ import React, { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import api from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import { Invoice, SalesOrder } from '../../types';
 import { StatusBadge, LoadingSpinner, EmptyState, Modal } from '../../components/common';
-import { Receipt, Plus, Download, CreditCard, DollarSign, AlertCircle, CheckCircle2, ShieldCheck, X, Award, FileText } from 'lucide-react';
+import { Receipt, Plus, Download, CreditCard, DollarSign, AlertCircle, CheckCircle2, ShieldCheck, X, Award, FileText, Eye, Pencil } from 'lucide-react';
 
 export const InvoicesPage: React.FC = () => {
+  const { user, hasPermission } = useAuth();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeSubTab = searchParams.get('sub') || 'invoices';
+
+  const canViewInvoices = hasPermission(['invoices:generate', 'payments:verify', 'credit:approve']);
+  const canViewPayments = hasPermission(['invoices:generate', 'payments:verify', 'credit:approve', 'config:manage']);
+  const canViewCommissionConfig = hasPermission('commissions:approve');
+  const canViewAudit = hasPermission('audit:view');
+
+  const explicitSub = searchParams.get('sub');
+  const defaultSub = canViewInvoices
+    ? 'invoices'
+    : canViewPayments
+    ? 'payments'
+    : canViewCommissionConfig
+    ? 'commissions'
+    : canViewAudit
+    ? 'audit'
+    : 'invoices';
+  const activeSubTab = explicitSub || defaultSub;
+
+  const isActiveSubTabAllowed =
+    (activeSubTab === 'invoices' && canViewInvoices) ||
+    (activeSubTab === 'payments' && canViewPayments) ||
+    (activeSubTab === 'commissions' && canViewCommissionConfig) ||
+    (activeSubTab === 'audit' && canViewAudit);
+
   const setActiveSubTab = (sub: string) => {
     const currentParams = new URLSearchParams(searchParams);
     if (sub === 'invoices') {
@@ -23,6 +48,10 @@ export const InvoicesPage: React.FC = () => {
   const [isGenerateOpen, setIsGenerateOpen] = useState(false);
   const [isPaymentOpen, setIsPaymentOpen] = useState(false);
   const [selectedInvoiceForPay, setSelectedInvoiceForPay] = useState<Invoice | null>(null);
+  const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [editInvoiceTarget, setEditInvoiceTarget] = useState<Invoice | null>(null);
+  const [editDueDate, setEditDueDate] = useState('');
+  const [editBillingAddress, setEditBillingAddress] = useState('');
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
@@ -37,8 +66,15 @@ export const InvoicesPage: React.FC = () => {
         return {};
       }
     },
-    enabled: activeSubTab === 'payments' || activeSubTab === 'commissions',
+    enabled: (activeSubTab === 'payments' && canViewPayments) || (activeSubTab === 'commissions' && canViewCommissionConfig),
   });
+
+  const { data: companyTaxData } = useQuery({
+    queryKey: ['company-tax-config'],
+    queryFn: async () => (await api.get('/admin/company-config')) as any,
+  });
+  const companyGstRate = Number(companyTaxData?.data?.gstRate ?? 9);
+  const companyCurrency = companyTaxData?.data?.defaultCurrency || 'SGD';
 
   // Fetch Audit Logs sub-module
   const { data: auditLogsData } = useQuery({
@@ -51,7 +87,7 @@ export const InvoicesPage: React.FC = () => {
         return [];
       }
     },
-    enabled: activeSubTab === 'audit',
+    enabled: activeSubTab === 'audit' && canViewAudit,
   });
 
   const updateConfigMutation = useMutation({
@@ -120,6 +156,8 @@ export const InvoicesPage: React.FC = () => {
     },
   });
 
+  const targetOrderId = searchParams.get('orderId');
+
   // Fetch approved orders ready for invoicing
   const { data: approvedOrders } = useQuery({
     queryKey: ['approved-orders'],
@@ -128,6 +166,15 @@ export const InvoicesPage: React.FC = () => {
       return res.data as SalesOrder[];
     },
   });
+
+  React.useEffect(() => {
+    if (!targetOrderId || !approvedOrders?.length) return;
+    const match = approvedOrders.find((o) => o.id === targetOrderId);
+    if (match) {
+      setOrderId(match.id);
+      setIsGenerateOpen(true);
+    }
+  }, [targetOrderId, approvedOrders]);
 
   // Generate invoice mutation
   const generateMutation = useMutation({
@@ -143,6 +190,20 @@ export const InvoicesPage: React.FC = () => {
     },
     onError: (err: any) => {
       showToast('error', err.message || 'Error generating invoice');
+    },
+  });
+
+  // Edit invoice mutation
+  const updateInvoiceMutation = useMutation({
+    mutationFn: async ({ id, dueDate, billingAddress }: { id: string; dueDate: string; billingAddress: string }) =>
+      api.put(`/finance/invoices/${id}`, { dueDate, billingAddress }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['invoices'] });
+      setEditInvoiceTarget(null);
+      showToast('success', 'Invoice updated successfully and PDF regenerated.');
+    },
+    onError: (err: any) => {
+      showToast('error', err?.response?.data?.message || err.message || 'Failed to update invoice');
     },
   });
 
@@ -251,11 +312,11 @@ export const InvoicesPage: React.FC = () => {
             <h1 className="text-xl font-bold text-slate-900">Finance & Invoices</h1>
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            IRAS-compliant Singapore GST (9%) tax invoices, payment reconciliation (SGD), commission controls, and audit logs.
+            IRAS-compliant Singapore GST ({companyGstRate}%) tax invoices, payment reconciliation ({companyCurrency}), commission controls, and audit logs.
           </p>
         </div>
 
-        {activeSubTab === 'invoices' && (
+        {activeSubTab === 'invoices' && canViewInvoices && (
           <button
             onClick={() => setIsGenerateOpen(true)}
             className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition-colors flex items-center shadow-sm"
@@ -268,61 +329,79 @@ export const InvoicesPage: React.FC = () => {
 
       {/* Sub-Module Tabs Header */}
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('invoices')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
-            activeSubTab === 'invoices'
-              ? 'bg-emerald-600 text-white shadow-xs'
-              : 'text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200'
-          }`}
-        >
-          <Receipt className="w-4 h-4" />
-          <span>Invoices & Billing</span>
-        </button>
+        {canViewInvoices && (
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('invoices')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
+              activeSubTab === 'invoices'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200'
+            }`}
+          >
+            <Receipt className="w-4 h-4" />
+            <span>Invoices & Billing</span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('payments')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
-            activeSubTab === 'payments'
-              ? 'bg-emerald-600 text-white shadow-xs'
-              : 'text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200'
-          }`}
-        >
-          <CreditCard className="w-4 h-4" />
-          <span>Payment Policies</span>
-        </button>
+        {canViewPayments && (
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('payments')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
+              activeSubTab === 'payments'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200'
+            }`}
+          >
+            <CreditCard className="w-4 h-4" />
+            <span>Payment Policies</span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('commissions')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
-            activeSubTab === 'commissions'
-              ? 'bg-emerald-600 text-white shadow-xs'
-              : 'text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200'
-          }`}
-        >
-          <Award className="w-4 h-4" />
-          <span>Commission Config</span>
-        </button>
+        {canViewCommissionConfig && (
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('commissions')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
+              activeSubTab === 'commissions'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200'
+            }`}
+          >
+            <Award className="w-4 h-4" />
+            <span>Commission Config</span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('audit')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
-            activeSubTab === 'audit'
-              ? 'bg-emerald-600 text-white shadow-xs'
-              : 'text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200'
-          }`}
-        >
-          <FileText className="w-4 h-4" />
-          <span>Reports & Audit Logs</span>
-        </button>
+        {canViewAudit && (
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('audit')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
+              activeSubTab === 'audit'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200'
+            }`}
+          >
+            <FileText className="w-4 h-4" />
+            <span>Reports & Audit Logs</span>
+          </button>
+        )}
       </div>
 
+      {!isActiveSubTabAllowed && (
+        <div className="bg-white rounded-xl border border-rose-200 p-8 text-center space-y-2 shadow-sm">
+          <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
+          <h3 className="text-base font-bold text-slate-900">Access Restricted</h3>
+          <p className="text-xs text-slate-600">
+            Your current role (<strong>{(user?.role || '').replace(/_/g, ' ')}</strong>) is not authorized to access this Finance section.
+          </p>
+        </div>
+      )}
+
       {/* 1. Invoices & Billing Sub-Module */}
-      {activeSubTab === 'invoices' && (
+      {activeSubTab === 'invoices' && canViewInvoices && (
         <>
           {/* Approved Orders Awaiting Invoice Generation */}
           {approvedOrders && approvedOrders.length > 0 && (
@@ -437,31 +516,55 @@ export const InvoicesPage: React.FC = () => {
                     <StatusBadge status={inv.paymentStatus} />
                   </td>
 
-                  <td className="py-3 px-4 text-right space-x-2">
-                    <button
-                      type="button"
-                      onClick={() => handleDownloadInvoicePdf(inv)}
-                      disabled={downloadingId === inv.id}
-                      className="inline-flex items-center px-2 py-1 rounded border border-slate-200 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 transition-colors disabled:opacity-50"
-                      title="Download Invoice PDF"
-                    >
-                      <Download className={`w-3 h-3 mr-1 ${downloadingId === inv.id ? 'animate-bounce text-emerald-600' : ''}`} />
-                      <span>{downloadingId === inv.id ? 'Downloading...' : 'PDF'}</span>
-                    </button>
-
-                    {inv.paymentStatus !== 'PAID' && (
+                  <td className="py-3 px-4 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center justify-end gap-1.5">
                       <button
-                        onClick={() => {
-                          setSelectedInvoiceForPay(inv);
-                          setPaymentAmount(inv.outstandingAmount);
-                          setPaymentReference(`UTR-${Math.floor(10000000 + Math.random() * 90000000)}`);
-                          setIsPaymentOpen(true);
-                        }}
-                        className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition-colors"
+                        type="button"
+                        onClick={() => setPreviewInvoice(inv)}
+                        className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-indigo-600 transition-colors"
+                        title="Preview Invoice"
                       >
-                        Record Payment
+                        <Eye className="w-3.5 h-3.5" />
                       </button>
-                    )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditInvoiceTarget(inv);
+                          setEditDueDate(inv.dueDate ? new Date(inv.dueDate).toISOString().slice(0, 10) : '2026-12-15');
+                          setEditBillingAddress(inv.billingAddress || inv.customer?.billingAddress || 'Corporate Office');
+                        }}
+                        className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition-colors"
+                        title="Edit Invoice"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadInvoicePdf(inv)}
+                        disabled={downloadingId === inv.id}
+                        className="inline-flex items-center px-2 py-1 rounded border border-slate-200 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 transition-colors disabled:opacity-50"
+                        title="Download Invoice PDF"
+                      >
+                        <Download className={`w-3 h-3 mr-1 ${downloadingId === inv.id ? 'animate-bounce text-emerald-600' : ''}`} />
+                        <span>{downloadingId === inv.id ? 'Downloading...' : 'PDF'}</span>
+                      </button>
+
+                      {inv.paymentStatus !== 'PAID' && (
+                        <button
+                          onClick={() => {
+                            setSelectedInvoiceForPay(inv);
+                            setPaymentAmount(inv.outstandingAmount);
+                            setPaymentReference(`UTR-${Math.floor(10000000 + Math.random() * 90000000)}`);
+                            setIsPaymentOpen(true);
+                          }}
+                          className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition-colors"
+                        >
+                          Record Payment
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -473,7 +576,7 @@ export const InvoicesPage: React.FC = () => {
       )}
 
       {/* 2. Payment Policies Sub-Module */}
-      {activeSubTab === 'payments' && (
+      {activeSubTab === 'payments' && canViewPayments && (
         <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
           <div className="flex items-center justify-between pb-4 border-b border-slate-100">
             <div>
@@ -520,7 +623,7 @@ export const InvoicesPage: React.FC = () => {
       )}
 
       {/* 3. Commission Configuration Sub-Module */}
-      {activeSubTab === 'commissions' && (
+      {activeSubTab === 'commissions' && canViewCommissionConfig && (
         <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
           <div className="flex items-center justify-between pb-4 border-b border-slate-100">
             <div>
@@ -565,7 +668,7 @@ export const InvoicesPage: React.FC = () => {
       )}
 
       {/* 4. Reports & Audit Logs Sub-Module */}
-      {activeSubTab === 'audit' && (
+      {activeSubTab === 'audit' && canViewAudit && (
         <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
           <div className="flex items-center justify-between pb-4 border-b border-slate-100">
             <div>
@@ -609,10 +712,10 @@ export const InvoicesPage: React.FC = () => {
       )}
 
       {/* Generate Invoice Modal */}
-      <Modal isOpen={isGenerateOpen} onClose={() => setIsGenerateOpen(false)} title="Generate Singapore GST (9%) Tax Invoice">
+      <Modal isOpen={isGenerateOpen} onClose={() => setIsGenerateOpen(false)} title={`Generate Singapore GST (${companyGstRate}%) Tax Invoice`}>
         <form onSubmit={handleGenerateSubmit} className="space-y-4">
           <p className="text-xs text-slate-600">
-            Select an approved sales order. The system will calculate Singapore GST @ 9%, itemize goods and tax amounts, and generate the official IRAS-compliant downloadable tax invoice PDF.
+            Select an approved sales order. The system will calculate Singapore GST @ {companyGstRate}%, itemize goods and tax amounts, and generate the official IRAS-compliant downloadable tax invoice PDF.
           </p>
 
           <div>
@@ -738,6 +841,140 @@ export const InvoicesPage: React.FC = () => {
             </div>
           </form>
         )}
+      </Modal>
+
+      {/* Preview Invoice Modal */}
+      <Modal
+        isOpen={!!previewInvoice}
+        onClose={() => setPreviewInvoice(null)}
+        title={`Invoice Preview: ${previewInvoice?.invoiceNumber || ''}`}
+      >
+        {previewInvoice && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-2 gap-3 bg-slate-50 p-3 rounded-lg border border-slate-200">
+              <div>
+                <p className="text-slate-400">Billed To</p>
+                <p className="font-bold text-slate-900">{previewInvoice.customer?.companyName}</p>
+                <p className="text-[10px] text-slate-500">UEN / GST: {previewInvoice.customer?.gstin || 'N/A'}</p>
+              </div>
+              <div>
+                <p className="text-slate-400">Payment Status</p>
+                <StatusBadge status={previewInvoice.paymentStatus} />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Due: {new Date(previewInvoice.dueDate).toLocaleDateString()}
+                </p>
+              </div>
+              <div className="col-span-2">
+                <p className="text-slate-400">Billing Address</p>
+                <p className="text-slate-800">{previewInvoice.billingAddress}</p>
+              </div>
+            </div>
+
+            <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
+              {previewInvoice.lines?.map((l: any, idx: number) => (
+                <div key={idx} className="p-2.5 flex justify-between items-center">
+                  <div>
+                    <p className="font-semibold text-slate-900">{l.description}</p>
+                    <p className="text-[10px] text-slate-500">
+                      Qty: {l.quantity} × SGD {Number(l.unitPrice).toFixed(2)} (GST: {l.taxRate}%)
+                    </p>
+                  </div>
+                  <span className="font-bold text-slate-900">SGD {Number(l.totalAmount).toFixed(2)}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 p-3 rounded-lg space-y-1">
+              <div className="flex justify-between text-slate-600">
+                <span>Subtotal</span>
+                <span className="font-mono">SGD {Number(previewInvoice.subtotal || 0).toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between text-slate-600">
+                <span>Discount</span>
+                <span className="font-mono">- SGD {Number((previewInvoice as any).discountAmount || 0).toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between text-slate-600">
+                <span>Taxable Amount</span>
+                <span className="font-mono">
+                  SGD {(Number(previewInvoice.subtotal || 0) - Number((previewInvoice as any).discountAmount || 0)).toFixed(2)}
+                </span>
+              </div>
+              <div className="flex justify-between text-slate-600">
+                <span>Singapore GST ({companyGstRate}%)</span>
+                <span className="font-mono">SGD {Number(previewInvoice.taxAmount || 0).toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between font-bold text-slate-900 pt-1 border-t border-slate-200">
+                <span>Total Invoice</span>
+                <span className="font-mono">SGD {Number(previewInvoice.totalAmount || 0).toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between text-emerald-700 font-semibold">
+                <span>Amount Paid</span>
+                <span className="font-mono">SGD {Number(previewInvoice.paidAmount || 0).toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between text-rose-700 font-bold">
+                <span>Balance Due</span>
+                <span className="font-mono">SGD {Number(previewInvoice.outstandingAmount || 0).toFixed(2)}</span>
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Edit Invoice Modal */}
+      <Modal
+        isOpen={!!editInvoiceTarget}
+        onClose={() => setEditInvoiceTarget(null)}
+        title={`Edit Invoice: ${editInvoiceTarget?.invoiceNumber || ''}`}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!editInvoiceTarget) return;
+            updateInvoiceMutation.mutate({
+              id: editInvoiceTarget.id,
+              dueDate: editDueDate,
+              billingAddress: editBillingAddress,
+            });
+          }}
+          className="space-y-4 text-xs"
+        >
+          <div>
+            <label className="block font-semibold text-slate-700">Payment Due Date *</label>
+            <input
+              type="date"
+              required
+              value={editDueDate}
+              onChange={(e) => setEditDueDate(e.target.value)}
+              className="mt-1 w-full p-2.5 rounded-lg border border-slate-300"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700">Billing Address *</label>
+            <textarea
+              rows={2}
+              required
+              value={editBillingAddress}
+              onChange={(e) => setEditBillingAddress(e.target.value)}
+              className="mt-1 w-full p-2.5 rounded-lg border border-slate-300"
+            />
+          </div>
+          <div className="pt-3 border-t border-slate-100 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setEditInvoiceTarget(null)}
+              className="px-4 py-2 border border-slate-200 rounded-lg text-slate-600 font-semibold"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={updateInvoiceMutation.isPending}
+              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-semibold"
+            >
+              {updateInvoiceMutation.isPending ? 'Saving...' : 'Save Changes'}
+            </button>
+          </div>
+        </form>
       </Modal>
 
       {/* Toast Notification */}

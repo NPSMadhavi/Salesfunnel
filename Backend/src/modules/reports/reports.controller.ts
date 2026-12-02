@@ -69,7 +69,7 @@ export const getRoleDashboard = async (req: Request, res: Response): Promise<any
     });
   }
 
-  // Admin / Executive overall system KPI dashboard
+  // Admin / Departmental role-specific KPI dashboards
   const [
     totalEmployees,
     totalProducts,
@@ -82,6 +82,16 @@ export const getRoleDashboard = async (req: Request, res: Response): Promise<any
     invoicesList,
     paymentsList,
     commissionsList,
+    pendingApprovals,
+    approvedOrders,
+    rejectedOrders,
+    awaitingFulfillment,
+    shipmentsProcessing,
+    shipmentsDispatched,
+    shipmentsDelivered,
+    warehousesTotal,
+    warehousesActive,
+    auditEventsCount,
   ] = await Promise.all([
     prisma.user.count({ where: { role: 'SALES_EMPLOYEE', status: 'ACTIVE' } }),
     prisma.product.count({ where: { status: 'ACTIVE' } }),
@@ -91,9 +101,19 @@ export const getRoleDashboard = async (req: Request, res: Response): Promise<any
     prisma.salesOrder.count(),
     prisma.invoice.count(),
     prisma.salesOrder.findMany({ select: { totalAmount: true, status: true } }),
-    prisma.invoice.findMany({ select: { totalAmount: true, paidAmount: true, outstandingAmount: true } }),
+    prisma.invoice.findMany({ select: { totalAmount: true, paidAmount: true, outstandingAmount: true, paymentStatus: true } }),
     prisma.payment.findMany({ select: { amount: true } }),
     prisma.commissionAccrual.findMany({ select: { calculatedAmount: true, status: true } }),
+    prisma.salesOrder.count({ where: { status: 'SUBMITTED' } }),
+    prisma.salesOrder.count({ where: { status: { in: ['SALES_APPROVED', 'INVOICE_ISSUED', 'PAYMENT_VERIFIED', 'RELEASED', 'FULFILLMENT', 'DELIVERED', 'CLOSED'] } } }),
+    prisma.salesOrder.count({ where: { status: 'REJECTED' } }),
+    prisma.salesOrder.count({ where: { status: { in: ['RELEASED', 'FULFILLMENT'] } } }),
+    prisma.shipment.count({ where: { status: 'PROCESSING' } }),
+    prisma.shipment.count({ where: { status: 'DISPATCHED' } }),
+    prisma.shipment.count({ where: { status: 'DELIVERED' } }),
+    prisma.warehouse.count(),
+    prisma.warehouse.count({ where: { isActive: true } }),
+    prisma.auditLog.count(),
   ]);
 
   const totalOrderValue = ordersList.reduce((acc: number, curr: any) => acc + Number(curr.totalAmount), 0);
@@ -105,6 +125,7 @@ export const getRoleDashboard = async (req: Request, res: Response): Promise<any
     success: true,
     role,
     data: {
+      currency: 'SGD',
       totalEmployees,
       totalProducts,
       totalCustomers,
@@ -116,6 +137,16 @@ export const getRoleDashboard = async (req: Request, res: Response): Promise<any
       revenueCollected,
       outstandingPayments,
       totalCommissionAccrued,
+      auditEventsCount,
+      salesOpsSummary: { pendingApprovals, approvedOrders, rejectedOrders },
+      logisticsSummary: {
+        awaitingFulfillment,
+        shipmentsProcessing,
+        shipmentsDispatched,
+        shipmentsDelivered,
+        pendingPod: shipmentsDispatched + shipmentsProcessing,
+      },
+      warehouseSummary: { total: warehousesTotal, active: warehousesActive, inactive: warehousesTotal - warehousesActive },
     },
   });
 };

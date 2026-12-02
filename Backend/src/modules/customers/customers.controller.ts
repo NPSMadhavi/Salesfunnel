@@ -3,30 +3,39 @@ import { z } from 'zod';
 import prisma from '../../prisma/client';
 import { logAuditEvent } from '../../middleware/auditLogger';
 
+const cleanStr = (s: string) => s.replace(/[\t\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+const DUMMY_REG_VALUES = new Set(['N/A', 'NA', 'NONE', 'NULL', '-', '--', 'DUMMY', 'TEST', 'TBD']);
+const normalizeOptionalReg = (v?: string) => {
+  if (!v) return undefined;
+  const cleaned = cleanStr(v).toUpperCase();
+  if (!cleaned || DUMMY_REG_VALUES.has(cleaned)) return undefined;
+  return cleaned;
+};
+
 const customerSchema = z.object({
-  companyName: z.string().min(2, 'Company name is required'),
-  customerType: z.string().default('Commercial'),
-  industry: z.string().optional(),
-  gstin: z.string().optional(),
-  companyRegNumber: z.string().optional(),
-  website: z.string().optional(),
-  primaryEmail: z.string().email('Valid email is required'),
-  primaryPhone: z.string().min(8, 'Phone number is required'),
-  billingAddress: z.string().min(5, 'Billing address is required'),
-  shippingAddress: z.string().min(5, 'Shipping address is required'),
-  country: z.string().default('India'),
-  state: z.string().min(2, 'State is required'),
-  city: z.string().min(2, 'City is required'),
-  postalCode: z.string().min(4, 'Postal code is required'),
+  companyName: z.string().transform(cleanStr).pipe(z.string().min(2, 'Company name is required')),
+  customerType: z.string().transform(cleanStr).default('Commercial'),
+  industry: z.string().optional().transform((v) => (v ? cleanStr(v) : v)),
+  gstin: z.string().optional().transform((v) => normalizeOptionalReg(v)),
+  companyRegNumber: z.string().optional().transform((v) => (v ? (DUMMY_REG_VALUES.has(cleanStr(v).toUpperCase()) ? undefined : cleanStr(v)) : undefined)),
+  website: z.string().optional().transform((v) => (v ? cleanStr(v) : v)),
+  primaryEmail: z.string().trim().email('Valid email is required'),
+  primaryPhone: z.string().transform(cleanStr).pipe(z.string().min(8, 'Phone number is required')),
+  billingAddress: z.string().transform(cleanStr).pipe(z.string().min(5, 'Billing address is required')),
+  shippingAddress: z.string().transform(cleanStr).pipe(z.string().min(5, 'Shipping address is required')),
+  country: z.string().transform(cleanStr).default('Singapore'),
+  state: z.string().transform(cleanStr).pipe(z.string().min(2, 'State is required')),
+  city: z.string().transform(cleanStr).pipe(z.string().min(2, 'City is required')),
+  postalCode: z.string().transform(cleanStr).pipe(z.string().min(4, 'Postal code is required')),
   notes: z.string().optional(),
   contacts: z
     .array(
       z.object({
-        contactName: z.string().min(2),
-        designation: z.string().optional(),
-        email: z.string().email(),
-        phone: z.string().min(8),
-        department: z.string().optional(),
+        contactName: z.string().transform(cleanStr).pipe(z.string().min(2)),
+        designation: z.string().optional().transform((v) => (v ? cleanStr(v) : v)),
+        email: z.string().trim().email(),
+        phone: z.string().transform(cleanStr).pipe(z.string().min(8)),
+        department: z.string().optional().transform((v) => (v ? cleanStr(v) : v)),
         isPrimary: z.boolean().default(false),
       })
     )
@@ -106,9 +115,23 @@ export const getCustomers = async (req: Request, res: Response): Promise<any> =>
     orderBy: { createdAt: 'desc' },
   });
 
+  const customerIds = customers.map((c: any) => c.id);
+  const superAdminCreationLogs = customerIds.length
+    ? await prisma.auditLog.findMany({
+        where: {
+          action: 'CREATE_CUSTOMER',
+          entityId: { in: customerIds },
+          userRole: 'SUPER_ADMIN',
+        },
+        select: { entityId: true },
+      })
+    : [];
+  const superAdminCreatedIds = new Set(superAdminCreationLogs.map((l: any) => l.entityId));
+
   const formattedCustomers = await Promise.all(
     customers.map(async (cust: any) => {
       const productMap = new Map<string, any>();
+      let parsedNotes: any = null;
 
       const addProduct = (p: any, source = 'assignment') => {
         if (!p || !p.id || productMap.has(p.id)) return;
@@ -129,10 +152,10 @@ export const getCustomers = async (req: Request, res: Response): Promise<any> =>
       // 1. Explicitly assigned product IDs stored in notes JSON
       if (cust.notes) {
         try {
-          const parsed = JSON.parse(cust.notes);
-          if (Array.isArray(parsed?.assignedProductIds) && parsed.assignedProductIds.length > 0) {
+          parsedNotes = JSON.parse(cust.notes);
+          if (Array.isArray(parsedNotes?.assignedProductIds) && parsedNotes.assignedProductIds.length > 0) {
             const explicit = await prisma.product.findMany({
-              where: { id: { in: parsed.assignedProductIds }, status: { not: 'ARCHIVED' } },
+              where: { id: { in: parsedNotes.assignedProductIds }, status: { not: 'ARCHIVED' } },
               select: { id: true, sku: true, name: true, category: true, basePrice: true, uom: true },
             });
             for (const p of explicit) {
@@ -160,8 +183,15 @@ export const getCustomers = async (req: Request, res: Response): Promise<any> =>
         if (ap.product) addProduct(ap.product, 'Employee Allocation');
       });
 
+      const createdBySuperAdmin =
+        parsedNotes?.createdByRole === 'SUPER_ADMIN' ||
+        superAdminCreatedIds.has(cust.id) ||
+        cust.assignedUser?.role === 'SUPER_ADMIN';
+
       return {
         ...cust,
+        createdBySuperAdmin,
+        createdByRole: createdBySuperAdmin ? 'SUPER_ADMIN' : (cust.assignedUser?.role || 'SALES_EMPLOYEE'),
         assignedProducts: Array.from(productMap.values()),
       };
     })
@@ -294,13 +324,12 @@ export const createCustomer = async (req: Request, res: Response): Promise<any> 
     ? (req.body as any).assignedProductIds
     : [];
 
-  let finalNotes: string | null = validated.notes || null;
-  if (assignedProductIds.length > 0) {
-    finalNotes = JSON.stringify({
-      assignedProductIds,
-      userNotes: validated.notes || '',
-    });
-  }
+  const finalNotes = JSON.stringify({
+    assignedProductIds,
+    userNotes: validated.notes || '',
+    createdById: req.user.id,
+    createdByRole: req.user.role,
+  });
 
   const customer = await prisma.customer.create({
     data: {
@@ -479,11 +508,11 @@ export const assignProductsToCustomer = async (req: Request, res: Response): Pro
 export const addCustomerContact = async (req: Request, res: Response): Promise<any> => {
   const { id } = req.params;
   const contactSchema = z.object({
-    contactName: z.string().min(2),
-    designation: z.string().optional(),
-    email: z.string().email(),
-    phone: z.string().min(8),
-    department: z.string().optional(),
+    contactName: z.string().transform(cleanStr).pipe(z.string().min(2)),
+    designation: z.string().optional().transform((v) => (v ? cleanStr(v) : v)),
+    email: z.string().trim().email(),
+    phone: z.string().transform(cleanStr).pipe(z.string().min(8)),
+    department: z.string().optional().transform((v) => (v ? cleanStr(v) : v)),
     isPrimary: z.boolean().default(false),
   });
 

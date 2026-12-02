@@ -371,16 +371,16 @@ export const convertLead = async (req: Request, res: Response): Promise<any> => 
 
   if (!lead) return res.status(404).json({ success: false, message: 'Lead not found' });
 
+  if (lead.status === 'CONVERTED' || lead.convertedToOppId) {
+    return res.status(400).json({ success: false, message: 'This lead has already been converted to an opportunity' });
+  }
+
   // STRICT RULE: Enable conversion ONLY when lead status is QUALIFIED
   if (lead.status !== 'QUALIFIED') {
     return res.status(400).json({
       success: false,
       message: 'Only QUALIFIED leads can be converted to an opportunity. Please qualify the lead first.',
     });
-  }
-
-  if (lead.status === 'CONVERTED' || lead.convertedToOppId) {
-    return res.status(400).json({ success: false, message: 'This lead has already been converted to an opportunity' });
   }
 
   const convertSchema = z.object({

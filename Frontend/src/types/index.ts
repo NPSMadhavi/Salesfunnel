@@ -15,6 +15,8 @@ export interface User {
   status: 'ACTIVE' | 'SUSPENDED' | 'EXITED';
   territory?: string;
   joiningDate?: string;
+  permissions?: string[];
+  modules?: string[];
 }
 
 export interface ProductCategory {
@@ -41,6 +43,14 @@ export interface Product {
   region?: string;
   availability: boolean;
   stockIndicator: string;
+  totalAvailableStock?: number;
+  availableQuantity?: number;
+  reservedQuantity?: number;
+  allocatedQuantity?: number;
+  incomingQuantity?: number;
+  dispatchedQuantity?: number;
+  totalPhysicalStock?: number;
+  lowStockThreshold?: number;
   leadTimeDays: number;
   sdsUrl?: string;
   hazardousFlag: boolean;

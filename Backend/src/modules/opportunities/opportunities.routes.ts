@@ -5,7 +5,7 @@ import {
   createOpportunity,
   updateOpportunityStage,
 } from './opportunities.controller';
-import { authenticateToken } from '../../middleware/auth';
+import { authenticateToken, requireRoles } from '../../middleware/auth';
 
 const router = Router();
 
@@ -13,7 +13,7 @@ router.use(authenticateToken);
 
 router.get('/', getOpportunities);
 router.get('/:id', getOpportunityById);
-router.post('/', createOpportunity);
-router.post('/:id/stage', updateOpportunityStage);
+router.post('/', requireRoles(['SALES_EMPLOYEE', 'SALES_OPERATIONS', 'SUPER_ADMIN']), createOpportunity);
+router.post('/:id/stage', requireRoles(['SALES_EMPLOYEE', 'SALES_OPERATIONS', 'SUPER_ADMIN']), updateOpportunityStage);
 
 export default router;

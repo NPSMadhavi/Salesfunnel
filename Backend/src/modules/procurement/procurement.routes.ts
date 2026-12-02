@@ -4,6 +4,7 @@ import {
   getPurchaseRequests,
   getPurchaseOrders,
   createPurchaseOrder,
+  approvePurchaseOrder,
   recordGoodsReceipt,
 } from './procurement.controller';
 import { authenticateToken, requireRoles } from '../../middleware/auth';
@@ -16,7 +17,9 @@ router.get('/suppliers', getSuppliers);
 router.get('/requests', getPurchaseRequests);
 router.get('/orders', getPurchaseOrders);
 
-router.use(requireRoles(['LOGISTICS', 'SUPER_ADMIN', 'SALES_OPERATIONS', 'SALES_EMPLOYEE']));
+router.post('/orders/:id/approve', requireRoles(['SUPER_ADMIN', 'SALES_OPERATIONS']), approvePurchaseOrder);
+
+router.use(requireRoles(['LOGISTICS', 'PROCUREMENT', 'SUPER_ADMIN']));
 
 router.post('/orders', createPurchaseOrder);
 router.post('/grn', recordGoodsReceipt);

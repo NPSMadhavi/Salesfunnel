@@ -1,15 +1,22 @@
 import { Request, Response, NextFunction } from 'express';
 import bcrypt from 'bcryptjs';
+import { z } from 'zod';
 import prisma from '../../prisma/client';
 import { logAuditEvent } from '../../middleware/auditLogger';
 import { UserRoleType, UserStatus } from '@prisma/client';
+import { getCompanyConfig, SUPPORTED_CURRENCIES } from '../../services/companyConfigService';
+import {
+  getRbacSummaryAndRoles,
+  updateRoleModulesInDb,
+  updateRolePermissionsInDb,
+} from '../../services/rbacService';
 
 // In-memory / DB-backed configuration store for Super Admin settings
 // Uses AuditLog or SystemConfig if available; persists in memory across requests with defaults
 const defaultConfigs: Record<string, any> = {
   system: {
     companyName: 'Hexachem Industries Ltd.',
-    defaultCurrency: 'USD',
+    defaultCurrency: 'SGD',
     fiscalYearStart: 'January',
     enforceMfaForAdmin: true,
     sessionTimeoutMinutes: 60,
@@ -33,6 +40,7 @@ const defaultConfigs: Record<string, any> = {
     displayOnlyEligibleProducts: true,
     minProductSelections: 1,
     maxProductSelections: 3,
+    requireApprovalForProductSelection: false,
     allowMultipleRepsPerProduct: true,
     requireSuperAdminSameTerritoryOverlap: true,
     requireSuperAdminCrossTerritoryPermission: true,
@@ -64,6 +72,29 @@ const defaultConfigs: Record<string, any> = {
     eligibleOnStatus: 'CLOSED',
     clawbackOnReturn: true,
   },
+};
+
+export const getApprovalRulesConfig = () => defaultConfigs.approvalRules;
+
+export const isProductEligibleForEmployee = (
+  product: { status?: string; availability?: boolean; region?: string | null },
+  userTerritory?: string | null,
+  enforceTerritories = true
+): boolean => {
+  if (product.status && product.status !== 'ACTIVE') return false;
+  if (product.availability === false) return false;
+  if (!enforceTerritories) return true;
+
+  const prodRegion = (product.region || '').trim();
+  const empTerritory = (userTerritory || '').trim();
+  if (!prodRegion || ['global', 'all', 'national'].includes(prodRegion.toLowerCase())) return true;
+  if (!empTerritory || ['global', 'all'].includes(empTerritory.toLowerCase())) return true;
+
+  const allowedRegions = prodRegion
+    .split(',')
+    .map((r) => r.trim().toLowerCase())
+    .filter(Boolean);
+  return allowedRegions.includes(empTerritory.toLowerCase());
 };
 
 const defaultRolePermissions: Record<string, string[]> = {
@@ -163,9 +194,10 @@ export const listEmployees = async (_req: Request, res: Response, next: NextFunc
         createdAt: true,
         updatedAt: true,
         assignedProducts: {
+          where: { status: { in: ['ACTIVE', 'PENDING'] } },
           include: {
             product: {
-              select: { id: true, sku: true, name: true, category: true, basePrice: true },
+              select: { id: true, sku: true, name: true, category: true, basePrice: true, status: true, region: true },
             },
           },
         },
@@ -414,10 +446,63 @@ export const listProductAssignments = async (_req: Request, res: Response, next:
 export const assignProductToEmployee = async (req: any, res: Response, next: NextFunction) => {
   try {
     const { employeeId, productId } = req.body;
+    const policy = defaultConfigs.approvalRules || {};
+    const maxSelections = Number(policy.maxProductSelections ?? 3);
+    const enforceTerritories = policy.enforceTerritories !== false;
+
+    const [employee, product] = await Promise.all([
+      prisma.user.findUnique({ where: { id: employeeId } }),
+      prisma.product.findUnique({ where: { id: productId } }),
+    ]);
+
+    if (!employee) {
+      return res.status(404).json({ success: false, message: 'Employee not found' });
+    }
+    if (!product || product.status !== 'ACTIVE' || !product.availability) {
+      return res.status(400).json({ success: false, message: 'Product is inactive or unavailable for assignment' });
+    }
+    if (!isProductEligibleForEmployee(product, employee.territory, enforceTerritories)) {
+      return res.status(403).json({
+        success: false,
+        message: `Product "${product.name}" (${product.region}) is not eligible for employee territory "${employee.territory || 'Unassigned'}".`,
+      });
+    }
+
+    const existing = await prisma.productAssignment.findUnique({
+      where: { userId_productId: { userId: employeeId, productId } },
+    });
+    if (!existing || !['ACTIVE', 'PENDING'].includes(existing.status)) {
+      const currentCount = await prisma.productAssignment.count({
+        where: { userId: employeeId, status: { in: ['ACTIVE', 'PENDING'] } },
+      });
+      if (currentCount >= maxSelections) {
+        return res.status(400).json({
+          success: false,
+          message: `Employee already has ${currentCount}/${maxSelections} active product assignments (policy maximum).`,
+        });
+      }
+    }
+
     const assignment = await (prisma as any).productAssignment.upsert({
       where: { userId_productId: { userId: employeeId, productId } },
-      update: { status: 'ACTIVE' },
-      create: { userId: employeeId, productId, status: 'ACTIVE' },
+      update: {
+        status: 'ACTIVE',
+        approvalStatus: 'APPROVED',
+        approvedBy: req.user?.name || 'Super Admin',
+        approvedAt: new Date(),
+        deactivatedAt: null,
+        territory: employee.territory || 'Global',
+      },
+      create: {
+        userId: employeeId,
+        productId,
+        status: 'ACTIVE',
+        approvalStatus: 'APPROVED',
+        requestedBy: req.user?.name || 'Super Admin',
+        approvedBy: req.user?.name || 'Super Admin',
+        approvedAt: new Date(),
+        territory: employee.territory || 'Global',
+      },
       include: {
         user: { select: { id: true, name: true, email: true } },
         product: { select: { id: true, sku: true, name: true } },
@@ -426,10 +511,11 @@ export const assignProductToEmployee = async (req: any, res: Response, next: Nex
 
     await logAuditEvent({
       userId: req.user?.id,
+      userRole: req.user?.role,
       action: 'ASSIGN_PRODUCT',
       entity: 'PRODUCT_ASSIGNMENT',
       entityId: assignment.id,
-      newState: { employeeId, productId },
+      newState: { employeeId, productId, approvedBy: req.user?.name },
     });
 
     res.status(201).json({ success: true, data: { ...assignment, employee: assignment.user } });
@@ -441,33 +527,339 @@ export const assignProductToEmployee = async (req: any, res: Response, next: Nex
 export const removeProductAssignment = async (req: any, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
-    await (prisma as any).productAssignment.delete({ where: { id } });
-    res.json({ success: true, message: 'Product assignment removed' });
+    const existing = await prisma.productAssignment.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Product assignment not found' });
+    }
+    const updated = await (prisma as any).productAssignment.update({
+      where: { id },
+      data: {
+        status: 'INACTIVE',
+        deactivatedAt: new Date(),
+      },
+    });
+    await logAuditEvent({
+      userId: req.user?.id,
+      userRole: req.user?.role,
+      action: 'DEACTIVATE_PRODUCT_ASSIGNMENT',
+      entity: 'PRODUCT_ASSIGNMENT',
+      entityId: id,
+      previousState: { status: existing.status },
+      newState: { status: 'INACTIVE', deactivatedAt: updated.deactivatedAt },
+    });
+    res.json({ success: true, message: 'Product assignment deactivated (history preserved)', data: updated });
   } catch (error) {
     next(error);
   }
 };
 
-export const getRolePermissions = async (_req: Request, res: Response) => {
-  res.json({ success: true, data: defaultRolePermissions });
-};
+export const reviewProductAssignment = async (req: any, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    const { decision, remarks } = req.body as { decision: 'APPROVED' | 'REJECTED'; remarks?: string };
 
-export const updateRolePermissions = async (req: any, res: Response) => {
-  const { role } = req.params;
-  const { permissions } = req.body;
-  if (Array.isArray(permissions)) {
-    defaultRolePermissions[role] = permissions;
+    if (!['APPROVED', 'REJECTED'].includes(decision)) {
+      return res.status(400).json({ success: false, message: 'decision must be APPROVED or REJECTED' });
+    }
+
+    const existing = await (prisma as any).productAssignment.findUnique({
+      where: { id },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+        product: { select: { id: true, sku: true, name: true } },
+      },
+    });
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Product assignment not found' });
+    }
+
+    const updated = await (prisma as any).productAssignment.update({
+      where: { id },
+      data: {
+        approvalStatus: decision,
+        status: decision === 'APPROVED' ? 'ACTIVE' : 'REJECTED',
+        approvedBy: req.user?.name || 'Super Admin',
+        approvedAt: new Date(),
+        approvalRemarks: remarks || null,
+        deactivatedAt: decision === 'REJECTED' ? new Date() : null,
+      },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+        product: { select: { id: true, sku: true, name: true } },
+      },
+    });
+
+    await logAuditEvent({
+      userId: req.user?.id,
+      userRole: req.user?.role,
+      action: `REVIEW_PRODUCT_ASSIGNMENT_${decision}`,
+      entity: 'PRODUCT_ASSIGNMENT',
+      entityId: id,
+      previousState: { status: existing.status, approvalStatus: existing.approvalStatus },
+      newState: { status: updated.status, approvalStatus: updated.approvalStatus, remarks: remarks || null },
+    });
+
+    res.json({
+      success: true,
+      message: `Product assignment ${decision.toLowerCase()}`,
+      data: { ...updated, employee: updated.user },
+    });
+  } catch (error) {
+    next(error);
   }
-  res.json({ success: true, data: { role, permissions: defaultRolePermissions[role] || [] } });
 };
 
-export const getConfigs = async (_req: Request, res: Response) => {
-  res.json({ success: true, data: defaultConfigs });
+export const getRolePermissions = async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rbac = await getRbacSummaryAndRoles();
+    res.json({
+      success: true,
+      data: rbac.rolesMap,
+      meta: {
+        roles: rbac.roleDetails,
+        modules: rbac.modules,
+        summary: rbac.summary,
+        protectedSuperAdminModules: rbac.protectedSuperAdminModules,
+        protectedSuperAdminPermissions: rbac.protectedSuperAdminPermissions,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const updateRolePermissions = async (req: any, res: Response, next: NextFunction) => {
+  try {
+    const { role } = req.params;
+    const { modules, permissions } = req.body;
+    const actorName = req.user?.name || req.user?.email || 'Super Admin';
+
+    let result: any;
+    if (Array.isArray(modules)) {
+      result = await updateRoleModulesInDb(role, modules, actorName);
+    } else if (Array.isArray(permissions)) {
+      result = await updateRolePermissionsInDb(role, permissions, actorName);
+    } else {
+      return res.status(400).json({ success: false, message: 'modules or permissions array is required' });
+    }
+
+    await logAuditEvent({
+      userId: req.user?.id,
+      userEmail: req.user?.email,
+      userRole: req.user?.role,
+      action: 'UPDATE_ROLE_PERMISSIONS',
+      entity: 'ROLE',
+      entityId: role,
+      previousState: {
+        modules: result.previousModules,
+        permissions: result.previousPermissions,
+      },
+      newState: {
+        roleName: result.role,
+        addedModules: result.addedModules || [],
+        removedModules: result.removedModules || [],
+        finalModules: result.finalModules || [],
+        addedPermissions: result.addedPermissions,
+        removedPermissions: result.removedPermissions,
+        finalPermissions: result.finalPermissions,
+        updatedBy: result.updatedBy,
+        updatedAt: result.updatedAt,
+      },
+    });
+
+    res.json({
+      success: true,
+      message: `Updated access for ${role}`,
+      data: { permissions: result.finalPermissions, ...result },
+    });
+  } catch (error: any) {
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
+    next(error);
+  }
+};
+
+export const getConfigs = async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const companyTax = await getCompanyConfig();
+    const syncedSystem = {
+      ...defaultConfigs.system,
+      defaultCurrency: companyTax.defaultCurrency,
+    };
+    res.json({ success: true, data: { ...defaultConfigs, system: syncedSystem, companyTax } });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getCompanyTaxConfig = async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const config = await getCompanyConfig();
+    res.json({ success: true, data: config });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const companyTaxConfigSchema = z.object({
+  legalCompanyName: z.string().trim().min(2, 'Legal Company Name is required'),
+  companyDescription: z.string().trim().optional().nullable(),
+  uen: z.string().trim().min(2, 'UEN is required'),
+  gstRegistrationNumber: z.string().trim().min(2, 'GST Registration Number is required'),
+  registeredAddress: z.string().trim().min(5, 'Registered Address is required'),
+  country: z.string().trim().min(2, 'Country is required'),
+  financeEmail: z.string().trim().email('Valid Finance Email is required'),
+  salesEmail: z.string().trim().email('Valid Sales Email is required'),
+  defaultCurrency: z.enum(SUPPORTED_CURRENCIES, {
+    errorMap: () => ({ message: `Supported currencies: ${SUPPORTED_CURRENCIES.join(', ')}` }),
+  }),
+  gstRate: z.coerce.number().min(0, 'GST rate cannot be negative').max(100, 'GST rate cannot exceed 100%'),
+});
+
+export const updateCompanyTaxConfig = async (req: any, res: Response, next: NextFunction) => {
+  try {
+    const validated = companyTaxConfigSchema.parse(req.body);
+    const previous = await getCompanyConfig();
+
+    const updated = await prisma.companyConfig.update({
+      where: { id: 'default' },
+      data: {
+        legalCompanyName: validated.legalCompanyName,
+        companyDescription: validated.companyDescription ?? previous.companyDescription,
+        uen: validated.uen,
+        gstRegistrationNumber: validated.gstRegistrationNumber,
+        registeredAddress: validated.registeredAddress,
+        country: validated.country,
+        financeEmail: validated.financeEmail,
+        salesEmail: validated.salesEmail,
+        defaultCurrency: validated.defaultCurrency,
+        gstRate: validated.gstRate,
+        updatedBy: req.user?.name || req.user?.email || 'Super Admin',
+      },
+    });
+
+    const formattedUpdated = { ...updated, gstRate: Number(updated.gstRate) };
+    const trackedKeys: (keyof typeof validated)[] = [
+      'legalCompanyName',
+      'companyDescription',
+      'uen',
+      'gstRegistrationNumber',
+      'registeredAddress',
+      'country',
+      'financeEmail',
+      'salesEmail',
+      'defaultCurrency',
+      'gstRate',
+    ];
+    const changedFields = trackedKeys.filter((k) => String((previous as any)[k] ?? '') !== String((formattedUpdated as any)[k] ?? ''));
+
+    await logAuditEvent({
+      userId: req.user?.id,
+      userEmail: req.user?.email,
+      userRole: req.user?.role,
+      action: 'UPDATE_COMPANY_TAX_CONFIG',
+      entity: 'COMPANY_CONFIG',
+      entityId: 'default',
+      previousState: previous,
+      newState: {
+        ...formattedUpdated,
+        changedFields,
+        updatedBy: formattedUpdated.updatedBy,
+        updatedAt: formattedUpdated.updatedAt,
+      },
+    });
+
+    res.json({
+      success: true,
+      message: 'Company & Tax Information updated successfully',
+      data: formattedUpdated,
+    });
+  } catch (error) {
+    next(error);
+  }
 };
 
 export const updateConfigSection = async (req: any, res: Response, next: NextFunction) => {
   try {
     const { section } = req.params;
+    const role = req.user?.role;
+    if (role) {
+      const { hasRolePermission, hasAnyRolePermission } = await import('../../services/rbacService');
+      if (section === 'system') {
+        if (role !== 'SUPER_ADMIN') {
+          return res.status(403).json({
+            success: false,
+            message: 'Only Super Admin can modify System Configuration.',
+          });
+        }
+      } else if (section === 'commission') {
+        const allowed = await hasRolePermission(role, 'commissions:approve');
+        if (!allowed) {
+          return res.status(403).json({
+            success: false,
+            message: `Access forbidden: role '${role}' lacks permission 'commissions:approve'.`,
+          });
+        }
+      } else if (section === 'paymentPolicies') {
+        const allowed = await hasAnyRolePermission(role, ['config:manage', 'invoices:generate', 'payments:verify']);
+        if (!allowed) {
+          return res.status(403).json({
+            success: false,
+            message: `Access forbidden: role '${role}' lacks payment policy configuration permissions.`,
+          });
+        }
+      } else {
+        const allowed = await hasRolePermission(role, 'config:manage');
+        if (!allowed) {
+          return res.status(403).json({
+            success: false,
+            message: `Access forbidden: role '${role}' lacks permission 'config:manage'.`,
+          });
+        }
+      }
+    }
+
+    if (section === 'system') {
+      const { companyName, defaultCurrency, fiscalYearStart, sessionTimeoutMinutes, enforceMfaForAdmin, maintenanceMode } =
+        req.body || {};
+      if (companyName !== undefined && String(companyName).trim().length < 2) {
+        return res.status(400).json({ success: false, message: 'Company Name must be at least 2 characters.' });
+      }
+      if (sessionTimeoutMinutes !== undefined) {
+        const mins = Number(sessionTimeoutMinutes);
+        if (!Number.isFinite(mins) || mins < 5 || mins > 1440) {
+          return res.status(400).json({
+            success: false,
+            message: 'Session Timeout (Minutes) must be between 5 and 1440.',
+          });
+        }
+      }
+      if (defaultCurrency !== undefined) {
+        const curr = String(defaultCurrency).trim().toUpperCase();
+        if (!SUPPORTED_CURRENCIES.includes(curr as any)) {
+          return res.status(400).json({
+            success: false,
+            message: `Unsupported currency '${curr}'. Supported: ${SUPPORTED_CURRENCIES.join(', ')}.`,
+          });
+        }
+        await prisma.companyConfig.update({
+          where: { id: 'default' },
+          data: { defaultCurrency: curr, updatedBy: req.user?.id || null },
+        });
+        req.body.defaultCurrency = curr;
+      }
+      if (fiscalYearStart !== undefined && String(fiscalYearStart).trim().length < 3) {
+        return res.status(400).json({ success: false, message: 'Valid Fiscal Year Start month is required.' });
+      }
+      if (enforceMfaForAdmin !== undefined && typeof enforceMfaForAdmin !== 'boolean') {
+        return res.status(400).json({ success: false, message: 'Enforce MFA for Admin must be boolean.' });
+      }
+      if (maintenanceMode !== undefined && typeof maintenanceMode !== 'boolean') {
+        return res.status(400).json({ success: false, message: 'Maintenance Mode must be boolean.' });
+      }
+    }
+
     defaultConfigs[section] = { ...(defaultConfigs[section] || {}), ...req.body };
 
     await logAuditEvent({
@@ -508,10 +900,13 @@ export const setEmployeeProducts = async (req: any, res: Response, next: NextFun
       return res.status(400).json({ success: false, message: 'productIds must be an array of IDs' });
     }
 
-    const minSelections = defaultConfigs.approvalRules?.minProductSelections ?? 1;
-    const maxSelections = defaultConfigs.approvalRules?.maxProductSelections ?? 3;
+    const uniqueIds = Array.from(new Set(productIds));
+    const policy = defaultConfigs.approvalRules || {};
+    const minSelections = Number(policy.minProductSelections ?? 1);
+    const maxSelections = Number(policy.maxProductSelections ?? 3);
+    const enforceTerritories = policy.enforceTerritories !== false;
 
-    if (productIds.length < minSelections || productIds.length > maxSelections) {
+    if (uniqueIds.length < minSelections || uniqueIds.length > maxSelections) {
       return res.status(400).json({
         success: false,
         message: `Product selection must be between ${minSelections} and ${maxSelections} active products according to company policy.`,
@@ -523,33 +918,76 @@ export const setEmployeeProducts = async (req: any, res: Response, next: NextFun
       return res.status(404).json({ success: false, message: 'Employee not found' });
     }
 
-    // Delete existing product assignments for this employee
-    await (prisma as any).productAssignment.deleteMany({
-      where: { userId: id },
+    const validProducts = await prisma.product.findMany({
+      where: { id: { in: uniqueIds }, status: 'ACTIVE', availability: true },
     });
-
-    // Create new assignments (non-exclusive: multiple salespeople can select the same product)
-    const newAssignments = [];
-    for (const pid of productIds) {
-      const a = await (prisma as any).productAssignment.create({
-        data: {
-          userId: id,
-          productId: pid,
-          status: 'ACTIVE',
-          territory: employee.territory || 'Global',
-          approvedBy: req.user?.name || 'Super Admin',
-        },
-        include: { product: true },
+    if (validProducts.length !== uniqueIds.length) {
+      return res.status(400).json({
+        success: false,
+        message: 'One or more selected products are invalid, inactive, or unavailable.',
       });
-      newAssignments.push(a);
     }
+
+    for (const p of validProducts) {
+      if (!isProductEligibleForEmployee(p, employee.territory, enforceTerritories)) {
+        return res.status(403).json({
+          success: false,
+          message: `Product "${p.name}" (${p.region}) is not eligible for employee territory "${employee.territory || 'Unassigned'}".`,
+        });
+      }
+    }
+
+    const existingActive = await prisma.productAssignment.findMany({
+      where: { userId: id, status: { in: ['ACTIVE', 'PENDING'] } },
+      select: { productId: true },
+    });
+    const prevIds = existingActive.map((e) => e.productId);
+
+    const newAssignments = await prisma.$transaction(async (tx: any) => {
+      await tx.productAssignment.updateMany({
+        where: { userId: id, productId: { notIn: uniqueIds }, status: { in: ['ACTIVE', 'PENDING'] } },
+        data: { status: 'INACTIVE', deactivatedAt: new Date() },
+      });
+
+      const createdOrUpdated = [];
+      for (const pid of uniqueIds) {
+        const a = await tx.productAssignment.upsert({
+          where: { userId_productId: { userId: id, productId: pid } },
+          update: {
+            status: 'ACTIVE',
+            approvalStatus: 'APPROVED',
+            territory: employee.territory || 'Global',
+            approvedBy: req.user?.name || 'Super Admin',
+            approvedAt: new Date(),
+            previousProductIds: JSON.stringify(prevIds),
+            deactivatedAt: null,
+          },
+          create: {
+            userId: id,
+            productId: pid,
+            status: 'ACTIVE',
+            approvalStatus: 'APPROVED',
+            territory: employee.territory || 'Global',
+            requestedBy: req.user?.name || 'Super Admin',
+            approvedBy: req.user?.name || 'Super Admin',
+            approvedAt: new Date(),
+            previousProductIds: JSON.stringify(prevIds),
+          },
+          include: { product: true },
+        });
+        createdOrUpdated.push(a);
+      }
+      return createdOrUpdated;
+    });
 
     await logAuditEvent({
       userId: req.user?.id,
+      userRole: req.user?.role,
       action: 'UPDATE_EMPLOYEE_PRODUCTS',
       entity: 'USER',
       entityId: id,
-      newState: { productIds },
+      previousState: { productIds: prevIds },
+      newState: { productIds: uniqueIds },
     });
 
     res.json({

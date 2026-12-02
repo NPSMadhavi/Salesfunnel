@@ -1,4 +1,5 @@
-import { Request, Response } from 'express';
+import { Request, Response, NextFunction } from 'express';
+import { PaymentStatus } from '@prisma/client';
 import { z } from 'zod';
 import fs from 'fs';
 import path from 'path';
@@ -8,6 +9,7 @@ import { createNotification, notifyRole } from '../../services/notificationServi
 import { generateInvoicePDF } from '../../services/pdfService';
 import { executeWorkflowTransition } from '../../services/workflowEngine';
 import { checkAndCreateShortagesForOrder } from '../procurement/procurement.controller';
+import { calculateDocumentFinancials, calculatePaymentSummary, roundCurrency } from '../../services/financialCalculationService';
 
 export const getInvoices = async (req: Request, res: Response): Promise<any> => {
   const { paymentStatus, search } = req.query;
@@ -93,38 +95,77 @@ export const generateInvoice = async (req: Request, res: Response): Promise<any>
 
   const invoiceNumber = `INV-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
 
-  const preparedLines = order.lines.map((l: any) => ({
-    productId: l.productId,
-    description: `${l.product.name} (SKU: ${l.sku})`,
-    quantity: l.quantity,
-    unitPrice: l.unitPrice,
-    taxRate: l.taxRate,
-    taxAmount: (l.quantity * l.unitPrice * (l.taxRate / 100)),
-    totalAmount: l.lineTotal,
-  }));
+  const calc = calculateDocumentFinancials(
+    order.lines.map((l: any) => ({
+      quantity: Number(l.quantity),
+      unitPrice: Number(l.unitPrice),
+      discountPercent: Number(l.discountPercent || 0),
+      taxRate: Number(l.taxRate),
+    })),
+    {
+      fixedDiscountAmount: Number(order.discountAmount || 0),
+    }
+  );
 
-  const invoice = await prisma.invoice.create({
-    data: {
-      invoiceNumber,
-      orderId: order.id,
-      customerId: order.customerId,
-      billingAddress: order.billingAddress,
-      invoiceDate: new Date(),
-      dueDate: new Date(dueDate),
-      subtotal: order.subtotal,
-      taxAmount: order.taxAmount,
-      discountAmount: order.discountAmount,
-      totalAmount: order.totalAmount,
-      paidAmount: 0.0,
-      outstandingAmount: order.totalAmount,
-      currency: order.currency,
-      paymentStatus: 'PENDING',
-      createdById: req.user.id,
-      lines: {
-        create: preparedLines,
+  const preparedLines = order.lines.map((l: any, idx: number) => {
+    const lineCalc = calc.lines[idx];
+    return {
+      productId: l.productId,
+      description: `${l.product.name} (SKU: ${l.sku})`,
+      quantity: lineCalc.quantity,
+      unitPrice: lineCalc.unitPrice,
+      taxRate: lineCalc.taxRate,
+      taxAmount: lineCalc.taxAmount,
+      totalAmount: lineCalc.lineTotal,
+    };
+  });
+
+  const invoice = await prisma.$transaction(async (tx: any) => {
+    const created = await tx.invoice.create({
+      data: {
+        invoiceNumber,
+        orderId: order.id,
+        customerId: order.customerId,
+        billingAddress: order.billingAddress,
+        invoiceDate: new Date(),
+        dueDate: new Date(dueDate),
+        subtotal: calc.subtotal,
+        taxAmount: calc.taxAmount,
+        discountAmount: calc.totalDiscount,
+        totalAmount: calc.grandTotal,
+        paidAmount: 0.0,
+        outstandingAmount: calc.grandTotal,
+        currency: order.currency,
+        paymentStatus: 'PENDING',
+        createdById: req.user!.id,
+        lines: {
+          create: preparedLines,
+        },
       },
-    },
-    include: { lines: true, customer: true, order: true },
+      include: {
+        lines: true,
+        customer: true,
+        order: { include: { lines: { include: { product: true } } } },
+        payments: true,
+      },
+    });
+
+    await tx.salesOrder.update({
+      where: { id: order.id },
+      data: { status: 'INVOICE_ISSUED' },
+    });
+
+    await tx.orderStatusHistory.create({
+      data: {
+        orderId: order.id,
+        previousStatus: order.status,
+        newStatus: 'INVOICE_ISSUED',
+        changedBy: req.user!.id,
+        reason: `Invoice ${invoiceNumber} issued by Finance`,
+      },
+    });
+
+    return created;
   });
 
   // Generate real PDF
@@ -136,7 +177,7 @@ export const generateInvoice = async (req: Request, res: Response): Promise<any>
     console.error('PDF generation warning:', err);
   }
 
-  // Transition Order status to INVOICE_ISSUED
+  // Record workflow transition
   await executeWorkflowTransition({
     entityType: 'ORDER',
     entityId: order.id,
@@ -145,21 +186,6 @@ export const generateInvoice = async (req: Request, res: Response): Promise<any>
     actorId: req.user.id,
     actorRole: req.user.role,
     reason: `Invoice ${invoiceNumber} issued`,
-  });
-
-  await prisma.salesOrder.update({
-    where: { id: order.id },
-    data: { status: 'INVOICE_ISSUED' },
-  });
-
-  await prisma.orderStatusHistory.create({
-    data: {
-      orderId: order.id,
-      previousStatus: order.status,
-      newStatus: 'INVOICE_ISSUED',
-      changedBy: req.user.id,
-      reason: `Invoice ${invoiceNumber} issued by Finance`,
-    },
   });
 
   await createNotification({
@@ -189,63 +215,99 @@ export const generateInvoice = async (req: Request, res: Response): Promise<any>
  * Evaluates payment release rule:
  * - Only release order when payment is satisfied!
  */
-export const recordPayment = async (req: Request, res: Response): Promise<any> => {
-  if (!req.user) return res.status(401).json({ success: false, message: 'Unauthorized' });
+export const recordPayment = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    if (!req.user) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-  const schema = z.object({
-    invoiceId: z.string().min(1, 'Invoice ID is required'),
-    amount: z.number().positive('Payment amount must be greater than 0'),
-    paymentDate: z.string().optional(),
-    paymentMethod: z.string().default('Bank Transfer'),
-    paymentReference: z.string().min(2, 'Payment reference/UTR is required'),
-    paymentEvidenceUrl: z.string().optional(),
-    notes: z.string().optional(),
-  });
+    const schema = z.object({
+      invoiceId: z.string().min(1, 'Invoice ID is required'),
+      amount: z.coerce.number().positive('Payment amount must be greater than 0'),
+      paymentDate: z.string().optional(),
+      paymentMethod: z.string().default('Bank Transfer'),
+      paymentReference: z.string().min(2, 'Payment reference/UTR is required'),
+      paymentEvidenceUrl: z.string().optional(),
+      notes: z.string().optional(),
+    });
 
-  const validated = schema.parse(req.body);
+    const validated = schema.parse(req.body);
 
-  const invoice = await prisma.invoice.findUnique({
-    where: { id: validated.invoiceId },
-    include: { order: true, customer: true },
-  });
+    const invoice = await prisma.invoice.findUnique({
+      where: { id: validated.invoiceId },
+      include: { order: true, customer: true },
+    });
 
-  if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
+    if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
 
-  const paymentNumber = `PAY-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
+    if (invoice.paymentStatus === PaymentStatus.PAID || Number(invoice.outstandingAmount) <= 0.01) {
+      return res.status(400).json({
+        success: false,
+        message: `Invoice ${invoice.invoiceNumber} is already fully paid.`,
+      });
+    }
 
-  const payment = await prisma.payment.create({
-    data: {
-      paymentNumber,
-      invoiceId: invoice.id,
-      orderId: invoice.orderId,
-      amount: validated.amount,
-      paymentDate: validated.paymentDate ? new Date(validated.paymentDate) : new Date(),
-      paymentMethod: validated.paymentMethod,
-      paymentReference: validated.paymentReference,
-      paymentEvidenceUrl: validated.paymentEvidenceUrl || null,
-      status: 'RECONCILED',
-      verifiedById: req.user.id,
-      verifiedAt: new Date(),
-      notes: validated.notes || null,
-    },
-  });
+    const outstanding = roundCurrency(Number(invoice.outstandingAmount));
+    const payAmount = roundCurrency(validated.amount);
+    if (payAmount > outstanding + 0.001) {
+      return res.status(400).json({
+        success: false,
+        message: `Overpayment rejected: payment amount (SGD ${payAmount.toFixed(2)}) exceeds outstanding balance (SGD ${outstanding.toFixed(2)}).`,
+      });
+    }
 
-  const newPaidAmount = Number(invoice.paidAmount) + validated.amount;
-  const newOutstanding = Math.max(0, Number(invoice.totalAmount) - newPaidAmount);
+    // Prevent duplicate UTR / payment reference
+    const duplicateRef = await prisma.payment.findFirst({
+      where: { paymentReference: { equals: validated.paymentReference.trim(), mode: 'insensitive' } },
+    });
+    if (duplicateRef) {
+      return res.status(409).json({
+        success: false,
+        message: `Duplicate payment reference '${validated.paymentReference}' already recorded (${duplicateRef.paymentNumber}).`,
+      });
+    }
 
-  let newPaymentStatus: string = 'PARTIALLY_PAID';
-  if (newOutstanding <= 0.01) {
-    newPaymentStatus = 'PAID';
-  }
+    const paymentNumber = `PAY-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
 
-  await prisma.invoice.update({
-    where: { id: invoice.id },
-    data: {
-      paidAmount: newPaidAmount,
-      outstandingAmount: newOutstanding,
-      paymentStatus: newPaymentStatus,
-    },
-  });
+    const { payment, newPaidAmount, newOutstanding, newPaymentStatus } = await prisma.$transaction(async (tx: any) => {
+      const createdPay = await tx.payment.create({
+        data: {
+          paymentNumber,
+          invoiceId: invoice.id,
+          orderId: invoice.orderId,
+          amount: payAmount,
+          paymentDate: validated.paymentDate ? new Date(validated.paymentDate) : new Date(),
+          paymentMethod: validated.paymentMethod,
+          paymentReference: validated.paymentReference.trim(),
+          paymentEvidenceUrl: validated.paymentEvidenceUrl || null,
+          status: PaymentStatus.PAID,
+          verifiedById: req.user!.id,
+          verifiedAt: new Date(),
+          notes: validated.notes || null,
+        },
+      });
+
+      const allInvoicePayments = await tx.payment.findMany({
+        where: { invoiceId: invoice.id },
+        select: { amount: true, status: true },
+      });
+
+      const summary = calculatePaymentSummary(Number(invoice.totalAmount), allInvoicePayments, invoice.dueDate);
+
+      await tx.invoice.update({
+        where: { id: invoice.id },
+        data: {
+          paidAmount: summary.amountPaid,
+          outstandingAmount: summary.balanceDue,
+          paymentStatus: summary.paymentStatus,
+        },
+      });
+
+      return {
+        payment: createdPay,
+        newPaidAmount: summary.amountPaid,
+        newOutstanding: summary.balanceDue,
+        newPaymentStatus: summary.paymentStatus,
+      };
+    });
 
   // Evaluate Order Release Rule:
   // If payment is fully satisfied (or authorized credit), transition order to PAYMENT_VERIFIED and RELEASED!
@@ -348,6 +410,9 @@ export const recordPayment = async (req: Request, res: Response): Promise<any> =
     message: `Payment of SGD ${validated.amount.toFixed(2)} recorded successfully`,
     data: { payment, newPaymentStatus, outstandingAmount: newOutstanding, orderReleased },
   });
+  } catch (error) {
+    next(error);
+  }
 };
 
 /**
@@ -444,8 +509,9 @@ export const downloadInvoicePDF = async (req: Request, res: Response): Promise<a
     where: { id },
     include: {
       customer: true,
-      order: true,
+      order: { include: { lines: { include: { product: true } } } },
       lines: true,
+      payments: true,
     },
   });
 
@@ -455,11 +521,11 @@ export const downloadInvoicePDF = async (req: Request, res: Response): Promise<a
   const uploadDir = path.join(process.cwd(), 'uploads', 'pdf');
   const filePath = path.join(uploadDir, fileName);
 
-  if (!fs.existsSync(filePath)) {
-    try {
-      await generateInvoicePDF(invoice);
-    } catch (err) {
-      console.error('Error generating Invoice PDF:', err);
+  try {
+    await generateInvoicePDF(invoice);
+  } catch (err) {
+    console.error('Error generating Invoice PDF:', err);
+    if (!fs.existsSync(filePath)) {
       return res.status(500).json({ success: false, message: 'Failed to generate invoice PDF' });
     }
   }
@@ -467,4 +533,49 @@ export const downloadInvoicePDF = async (req: Request, res: Response): Promise<a
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
   return res.download(filePath, fileName);
+};
+
+export const updateInvoice = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    if (!req.user) return res.status(401).json({ success: false, message: 'Unauthorized' });
+    const { id } = req.params;
+
+    const schema = z.object({
+      dueDate: z.string().min(1, 'Due date is required'),
+      billingAddress: z.string().trim().min(4, 'Billing address is required'),
+    });
+    const validated = schema.parse(req.body);
+
+    const existing = await prisma.invoice.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ success: false, message: 'Invoice not found' });
+
+    const updated = await prisma.invoice.update({
+      where: { id },
+      data: {
+        dueDate: new Date(validated.dueDate),
+        billingAddress: validated.billingAddress,
+      },
+      include: { customer: true, order: true, lines: true, payments: true },
+    });
+
+    try {
+      await generateInvoicePDF(updated);
+    } catch (err) {
+      console.error('Invoice PDF regeneration warning:', err);
+    }
+
+    await logAuditEvent({
+      userId: req.user.id,
+      userRole: req.user.role,
+      action: 'UPDATE_INVOICE',
+      entity: 'Invoice',
+      entityId: id,
+      previousState: { dueDate: existing.dueDate, billingAddress: existing.billingAddress },
+      newState: { dueDate: updated.dueDate, billingAddress: updated.billingAddress },
+    });
+
+    return res.json({ success: true, message: 'Invoice updated successfully', data: updated });
+  } catch (error) {
+    next(error);
+  }
 };

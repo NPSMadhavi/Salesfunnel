@@ -4,7 +4,7 @@ import api from '../../services/api';
 import { Product } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { StatusBadge, LoadingSpinner, Modal } from '../../components/common';
-import { Package, ShieldAlert, FileText, Check, Plus, AlertCircle, Info, CheckCircle2, X } from 'lucide-react';
+import { Package, ShieldAlert, Check, Plus, AlertCircle, Info, CheckCircle2, X } from 'lucide-react';
 
 export const ProductsPage: React.FC = () => {
   const { user } = useAuth();
@@ -21,11 +21,28 @@ export const ProductsPage: React.FC = () => {
     setTimeout(() => setToast(null), 4000);
   }, []);
 
-  // Fetch full catalog
-  const { data: allProducts, isLoading: loadingAll } = useQuery({
-    queryKey: ['products'],
+  // Fetch product selection policy (min/max/approval)
+  const { data: selectionPolicy } = useQuery({
+    queryKey: ['product-selection-policy'],
     queryFn: async () => {
-      const res: any = await api.get('/products');
+      const res: any = await api.get('/products/policy');
+      return res.data as {
+        minProductSelections: number;
+        maxProductSelections: number;
+        requireApprovalForProductSelection: boolean;
+        displayOnlyEligibleProducts: boolean;
+      };
+    },
+  });
+
+  const minSelections = selectionPolicy?.minProductSelections ?? 1;
+  const maxSelections = selectionPolicy?.maxProductSelections ?? 3;
+
+  // Fetch eligible catalog for sales employees, or full catalog for other roles
+  const { data: allProducts, isLoading: loadingAll } = useQuery({
+    queryKey: ['products', isEmployee ? 'eligible' : 'all'],
+    queryFn: async () => {
+      const res: any = await api.get(isEmployee ? '/products/eligible' : '/products');
       return res.data as Product[];
     },
   });
@@ -35,7 +52,7 @@ export const ProductsPage: React.FC = () => {
     queryKey: ['my-assigned-products'],
     queryFn: async () => {
       const res: any = await api.get('/products/my-assigned');
-      return res.data as Product[];
+      return res.data as (Product & { assignmentStatus?: string; approvalStatus?: string })[];
     },
     enabled: isEmployee,
   });
@@ -46,10 +63,14 @@ export const ProductsPage: React.FC = () => {
       const res: any = await api.post('/products/select', { productIds });
       return res;
     },
-    onSuccess: () => {
+    onSuccess: (res: any) => {
       queryClient.invalidateQueries({ queryKey: ['my-assigned-products'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-stats'] });
       setIsSelectModalOpen(false);
+      showToast('success', res?.message || 'Product selection saved successfully.');
+    },
+    onError: (err: any) => {
+      showToast('error', err?.response?.data?.message || 'Failed to save product selection.');
     },
   });
 
@@ -64,8 +85,8 @@ export const ProductsPage: React.FC = () => {
     if (selectedIds.includes(id)) {
       setSelectedIds(selectedIds.filter((pId) => pId !== id));
     } else {
-      if (selectedIds.length >= 3) {
-        showToast('error', 'You can select a maximum of 3 products according to company sales policy.');
+      if (selectedIds.length >= maxSelections) {
+        showToast('error', `You can select a maximum of ${maxSelections} product(s) according to company sales policy.`);
         return;
       }
       setSelectedIds([...selectedIds, id]);
@@ -73,8 +94,8 @@ export const ProductsPage: React.FC = () => {
   };
 
   const handleSaveSelection = () => {
-    if (selectedIds.length === 0) {
-      showToast('error', 'You must select at least 1 product.');
+    if (selectedIds.length < minSelections) {
+      showToast('error', `You must select at least ${minSelections} product(s).`);
       return;
     }
     selectMutation.mutate(selectedIds);
@@ -122,86 +143,102 @@ export const ProductsPage: React.FC = () => {
               className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition-colors flex items-center shadow-sm"
             >
               <Package className="w-4 h-4 mr-1.5" />
-              <span>Select Products (1–3)</span>
+              <span>Select Products ({minSelections}–{maxSelections})</span>
             </button>
           </div>
         )}
       </div>
 
-      {/* Product Cards Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-        {displayedProducts.map((product) => (
-          <div
-            key={product.id}
-            className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm hover:shadow-md transition-all flex flex-col justify-between"
-          >
-            <div>
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                    {product.category?.name || 'Chemical'}
-                  </span>
-                  <h3 className="text-base font-bold text-slate-900 mt-0.5">{product.name}</h3>
-                  <p className="text-xs font-mono font-semibold text-emerald-700 mt-0.5">SKU: {product.sku}</p>
-                </div>
-                <StatusBadge status={product.stockIndicator || 'IN_STOCK'} />
-              </div>
+      {/* Products List Table */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-x-auto">
+        <table className="w-full text-left text-xs">
+          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-semibold">
+            <tr>
+              <th className="py-3 px-4">Product & SKU</th>
+              <th className="py-3 px-4">Category</th>
+              <th className="py-3 px-4">Specifications & MOQ</th>
+              <th className="py-3 px-4">Base Unit Price</th>
+              <th className="py-3 px-4">Stock Status</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {displayedProducts.map((product) => {
+              const availableQty = Number(product.totalAvailableStock ?? product.availableQuantity ?? 0);
+              const liveStatus =
+                availableQty <= 0
+                  ? 'OUT_OF_STOCK'
+                  : product.stockIndicator || 'IN_STOCK';
+              const stockTone =
+                liveStatus === 'OUT_OF_STOCK'
+                  ? 'text-rose-700 bg-rose-50 border-rose-200'
+                  : liveStatus === 'LOW_STOCK'
+                  ? 'text-amber-700 bg-amber-50 border-amber-200'
+                  : 'text-emerald-700 bg-emerald-50 border-emerald-200';
 
-              <p className="text-xs text-slate-600 mt-3 line-clamp-2 leading-relaxed">{product.description}</p>
+              return (
+              <tr key={product.id} className="hover:bg-slate-50/70 transition-colors">
+                <td className="py-3 px-4">
+                  <p className="font-bold text-slate-900 text-sm">{product.name}</p>
+                  <div className="flex flex-wrap items-center gap-2 mt-1">
+                    <span className="text-[11px] font-mono font-semibold text-emerald-700">SKU: {product.sku}</span>
+                    <span className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded border ${stockTone}`}>
+                      Available Stock: <strong className="font-bold">{availableQty} {product.uom}</strong>
+                    </span>
+                    {product.hazardousFlag && (
+                      <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 font-semibold">
+                        <ShieldAlert className="w-3 h-3 shrink-0" />
+                        Hazchem
+                      </span>
+                    )}
+                  </div>
+                </td>
 
-              {/* Technical Specifications */}
-              <div className="mt-3 p-3 rounded-lg bg-slate-50 border border-slate-100 text-[11px] text-slate-700 space-y-1">
-                <p>
-                  <strong>Specs:</strong> {product.technicalSpecs || 'Standard industrial purity'}
-                </p>
-                <p>
-                  <strong>Packaging:</strong> {product.uom} • <strong>MOQ:</strong> {product.minOrderQty} units
-                </p>
-                <p>
-                  <strong>Lead Time:</strong> {product.leadTimeDays} business days
-                </p>
-              </div>
+                <td className="py-3 px-4 text-slate-600 font-medium">
+                  {product.category?.name || 'Chemical'}
+                </td>
 
-              {/* Hazardous compliance flag */}
-              {product.hazardousFlag && (
-                <div className="mt-2.5 flex items-center space-x-1.5 text-[11px] text-amber-700 bg-amber-50 px-2.5 py-1.5 rounded-lg border border-amber-200 font-medium">
-                  <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                  <span>Hazardous Class Material — Requires DG compliant transport</span>
-                </div>
-              )}
-            </div>
+                <td className="py-3 px-4 text-slate-600">
+                  <p>{product.technicalSpecs || 'Standard industrial purity'}</p>
+                  <p className="text-[10px] text-slate-400 mt-0.5">
+                    Pack: {product.uom} • MOQ: {product.minOrderQty} • Lead: {product.leadTimeDays} days
+                  </p>
+                </td>
 
-            <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between">
-              <div>
-                <span className="text-[10px] text-slate-400 block font-medium">Base Unit Price</span>
-                <span className="text-base font-bold text-slate-900">
-                  SGD {Number(product.basePrice).toLocaleString()}
-                </span>
-                <span className="text-[10px] text-slate-500 ml-1">/ {product.uom}</span>
-              </div>
+                <td className="py-3 px-4 font-bold text-slate-900 whitespace-nowrap">
+                  SGD {Number(product.basePrice).toLocaleString()}{' '}
+                  <span className="text-[10px] text-slate-500 font-normal">/ {product.uom}</span>
+                </td>
 
-              <button
-                onClick={() => showToast('info', `Safety Data Sheet: ${product.sdsUrl || 'Standard SDS file available on request.'}`)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition-colors flex items-center"
-              >
-                <FileText className="w-3.5 h-3.5 mr-1 text-slate-400" />
-                <span>SDS Sheet</span>
-              </button>
-            </div>
-          </div>
-        ))}
+                <td className="py-3 px-4">
+                  <div className="flex flex-col items-start gap-1">
+                    <StatusBadge status={liveStatus} />
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      {availableQty} {product.uom}
+                    </span>
+                  </div>
+                </td>
+              </tr>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
 
       {/* Product Selection Modal */}
       <Modal
         isOpen={isSelectModalOpen}
         onClose={() => setIsSelectModalOpen(false)}
-        title="Select Assigned Products (Minimum 1, Maximum 3)"
+        title={`Select Assigned Products (Minimum ${minSelections}, Maximum ${maxSelections})`}
       >
         <div className="space-y-4">
           <p className="text-xs text-slate-600 leading-relaxed">
-            Choose between 1 and 3 chemical products to sell. You are authorized to prepare quotations and register orders
+            Choose between {minSelections} and {maxSelections} eligible chemical products to sell in your territory. You are authorized to prepare quotations and register orders
             for your selected products. Multiple representatives may select the same products.
+            {selectionPolicy?.requireApprovalForProductSelection && (
+              <span className="block mt-1 text-amber-700 font-semibold">
+                Note: Super Admin approval is required before new product selections become active.
+              </span>
+            )}
           </p>
 
           <div className="space-y-2.5 max-h-80 overflow-y-auto custom-scrollbar pr-1">
@@ -220,7 +257,7 @@ export const ProductsPage: React.FC = () => {
                   <div>
                     <p className="text-xs font-bold text-slate-900">{p.name}</p>
                     <p className="text-[11px] text-slate-500 font-mono mt-0.5">
-                      {p.sku} • Base: SGD {Number(p.basePrice).toLocaleString()} / {p.uom}
+                      {p.sku} • Base: SGD {Number(p.basePrice).toLocaleString()} / {p.uom} • Available: {Number(p.totalAvailableStock ?? p.availableQuantity ?? 0)} {p.uom}
                     </p>
                   </div>
                   <div
@@ -237,7 +274,7 @@ export const ProductsPage: React.FC = () => {
 
           <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
             <span className="text-xs font-bold text-slate-700">
-              Selected: <strong className="text-emerald-600">{selectedIds.length}</strong> / 3
+              Selected: <strong className="text-emerald-600">{selectedIds.length}</strong> / {maxSelections}
             </span>
             <div className="flex space-x-2">
               <button

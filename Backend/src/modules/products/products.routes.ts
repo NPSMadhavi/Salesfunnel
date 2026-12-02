@@ -8,14 +8,18 @@ import {
   getCategories,
   getMyAssignedProducts,
   selectAssignedProducts,
+  getProductSelectionPolicy,
+  getEligibleProducts,
 } from './products.controller';
-import { authenticateToken, requireRoles } from '../../middleware/auth';
+import { authenticateToken, requirePermission } from '../../middleware/auth';
 
 const router = Router();
 
 router.use(authenticateToken);
 
 // Employee routes
+router.get('/policy', getProductSelectionPolicy);
+router.get('/eligible', getEligibleProducts);
 router.get('/my-assigned', getMyAssignedProducts);
 router.post('/select', selectAssignedProducts);
 
@@ -24,9 +28,9 @@ router.get('/categories', getCategories);
 router.get('/', getProducts);
 router.get('/:id', getProductById);
 
-// Admin-only management
-router.post('/', requireRoles(['SUPER_ADMIN']), createProduct);
-router.put('/:id', requireRoles(['SUPER_ADMIN']), updateProduct);
-router.delete('/:id', requireRoles(['SUPER_ADMIN']), deleteProduct);
+// Product management (permission-backed)
+router.post('/', requirePermission('products:manage'), createProduct);
+router.put('/:id', requirePermission('products:manage'), updateProduct);
+router.delete('/:id', requirePermission('products:manage'), deleteProduct);
 
 export default router;

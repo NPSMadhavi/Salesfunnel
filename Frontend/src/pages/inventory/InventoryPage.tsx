@@ -23,9 +23,9 @@ export const InventoryPage: React.FC = () => {
   });
 
   const { data: warehouses } = useQuery({
-    queryKey: ['warehouses'],
+    queryKey: ['warehouses-active'],
     queryFn: async () => {
-      const res: any = await api.get('/inventory/warehouses');
+      const res: any = await api.get('/inventory/warehouses?activeOnly=true');
       return res.data as Warehouse[];
     },
   });
@@ -48,6 +48,8 @@ export const InventoryPage: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['inventory-overview'] });
       queryClient.invalidateQueries({ queryKey: ['orders-awaiting-allocation'] });
       queryClient.invalidateQueries({ queryKey: ['purchase-requests'] });
+      queryClient.invalidateQueries({ queryKey: ['products'] });
+      queryClient.invalidateQueries({ queryKey: ['my-assigned-products'] });
       if (data.hasShortage) {
         showToast('error', 'Stock shortage detected. Purchase Request generated automatically for Procurement.');
       } else {

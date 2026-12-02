@@ -30,8 +30,6 @@ import { QuotationsPage } from '../quotations/QuotationsPage';
 import { OrdersPage } from '../orders/OrdersPage';
 import { ApprovalsPage } from '../sales-operations/ApprovalsPage';
 import { InvoicesPage } from '../finance/InvoicesPage';
-import { InventoryPage } from '../inventory/InventoryPage';
-import { ProcurementPage } from '../procurement/ProcurementPage';
 import { ShipmentsPage } from '../logistics/ShipmentsPage';
 import { CommissionsPage } from '../commissions/CommissionsPage';
 
@@ -45,14 +43,12 @@ const FUNNEL_MODULES = [
   { id: 'orders', label: 'Sales Orders', icon: ShoppingCart, role: 'SALES_EMPLOYEE' },
   { id: 'approvals', label: 'Sales Ops Approval', icon: ShieldCheck, role: 'SALES_OPERATIONS' },
   { id: 'finance', label: 'Finance & Invoices', icon: Receipt, role: 'FINANCE' },
-  { id: 'inventory', label: 'Inventory', icon: Boxes, role: 'LOGISTICS' },
-  { id: 'procurement', label: 'Procurement', icon: Building2, role: 'LOGISTICS' },
   { id: 'logistics', label: 'Logistics & POD', icon: Truck, role: 'LOGISTICS' },
   { id: 'commissions', label: 'Commissions', icon: Award, role: 'FINANCE' },
 ];
 
 export const UnifiedSalesFunnelPage: React.FC = () => {
-  const { user } = useAuth();
+  const { user, hasPermission } = useAuth();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const activeModule = searchParams.get('module') || 'timeline';
@@ -90,6 +86,24 @@ export const UnifiedSalesFunnelPage: React.FC = () => {
   const activityTimeline = timelineData?.data?.activityTimeline || [];
 
   const userRole = user?.role || 'SALES_EMPLOYEE';
+
+  const MODULE_REQUIRED_PERMISSIONS: Record<string, string[]> = {
+    timeline: ['funnel:view'],
+    products: ['products:view_assigned'],
+    customers: ['customers:create', 'customers:edit', 'customers:view_all'],
+    leads: ['leads:manage'],
+    opportunities: ['opportunities:manage'],
+    quotations: ['quotations:create', 'quotations:approve'],
+    orders: ['orders:create', 'orders:submit', 'orders:view_all', 'orders:close', 'orders:override'],
+    approvals: ['orders:validate', 'approvals:decide'],
+    finance: ['invoices:generate', 'payments:verify', 'credit:approve', 'commissions:approve', 'audit:view'],
+    commissions: ['commissions:view_own', 'commissions:approve'],
+    logistics: ['shipments:dispatch', 'delivery:confirm_pod'],
+  };
+
+  const requiredForActive = MODULE_REQUIRED_PERMISSIONS[activeModule];
+  const isModuleAllowed =
+    activeModule === 'timeline' || (Boolean(requiredForActive) && hasPermission(requiredForActive));
 
   const statusBadge = (status: string) => {
     switch (status) {
@@ -165,7 +179,7 @@ export const UnifiedSalesFunnelPage: React.FC = () => {
                     </span>
                   </div>
                   <div className="text-xs text-slate-600 mt-1">
-                    {ord.customer?.companyName || 'Customer'} • ${Number(ord.totalAmount || 0).toLocaleString()}
+                    {ord.customer?.companyName || 'Customer'} • {ord.currency || 'SGD'} {Number(ord.totalAmount || 0).toLocaleString()}
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
                     Rep: {ord.salesRep?.name || ord.salesRep?.email || 'Unassigned'}
@@ -191,7 +205,7 @@ export const UnifiedSalesFunnelPage: React.FC = () => {
                         Order {selectedOrder.orderNumber} — Unified Workflow Timeline
                       </h2>
                       <p className="text-xs text-slate-500">
-                        Customer: {selectedOrder.customer?.companyName} • Total: $
+                        Customer: {selectedOrder.customer?.companyName} • Total: {selectedOrder.currency || 'SGD'}{' '}
                         {Number(selectedOrder.totalAmount || 0).toLocaleString()} • Status:{' '}
                         <span className="font-semibold text-indigo-700">{selectedOrder.status}</span>
                       </p>
@@ -283,7 +297,7 @@ export const UnifiedSalesFunnelPage: React.FC = () => {
                           <div key={a.id} className="p-2 bg-slate-50 rounded border">
                             <div className="font-medium">{a.decision || 'PENDING'}</div>
                             <div className="text-slate-500">
-                              {a.approver?.name || 'Sales Ops'} • {a.comments || 'No comments'}
+                              {a.approver?.name || 'Sales Ops'} • {a.reason || 'No comments'}
                             </div>
                           </div>
                         ))}
@@ -300,10 +314,10 @@ export const UnifiedSalesFunnelPage: React.FC = () => {
                         {paymentInfo.map((inv: any) => (
                           <div key={inv.id} className="p-2 bg-slate-50 rounded border">
                             <div className="font-medium">
-                              {inv.invoiceNumber} — {inv.status}
+                              {inv.invoiceNumber} — {inv.paymentStatus}
                             </div>
                             <div className="text-slate-500">
-                              Amount: ${Number(inv.totalAmount || 0).toLocaleString()}
+                              Amount: SGD {Number(inv.totalAmount || 0).toLocaleString()}
                             </div>
                           </div>
                         ))}
@@ -337,7 +351,7 @@ export const UnifiedSalesFunnelPage: React.FC = () => {
                       <div className="space-y-1.5 text-xs max-h-40 overflow-y-auto">
                         {activityTimeline.map((h: any) => (
                           <div key={h.id} className="flex justify-between py-1 border-b border-slate-100">
-                            <span className="font-medium">{h.toStatus}</span>
+                            <span className="font-medium">{h.newStatus}</span>
                             <span className="text-slate-400">{new Date(h.createdAt).toLocaleString()}</span>
                           </div>
                         ))}
@@ -355,19 +369,28 @@ export const UnifiedSalesFunnelPage: React.FC = () => {
         </div>
       )}
 
-      {/* Embedded Unified Modules (Same Workspace, No Separate Department Portals) */}
-      {activeModule === 'products' && <ProductsPage />}
-      {activeModule === 'customers' && <CustomersPage />}
-      {activeModule === 'leads' && <LeadsPage />}
-      {activeModule === 'opportunities' && <OpportunitiesPage />}
-      {activeModule === 'quotations' && <QuotationsPage />}
-      {activeModule === 'orders' && <OrdersPage />}
-      {activeModule === 'approvals' && <ApprovalsPage />}
-      {activeModule === 'finance' && <InvoicesPage />}
-      {activeModule === 'inventory' && <InventoryPage />}
-      {activeModule === 'procurement' && <ProcurementPage />}
-      {activeModule === 'logistics' && <ShipmentsPage />}
-      {activeModule === 'commissions' && <CommissionsPage />}
+      {/* Unauthorized Module Guard */}
+      {activeModule !== 'timeline' && !isModuleAllowed && (
+        <div className="bg-white rounded-xl border border-rose-200 p-8 text-center space-y-2 shadow-sm">
+          <AlertTriangle className="w-8 h-8 text-rose-500 mx-auto" />
+          <h3 className="text-base font-bold text-slate-900">Access Restricted</h3>
+          <p className="text-xs text-slate-600">
+            Your current role (<strong>{userRole.replace(/_/g, ' ')}</strong>) is not authorized to access this module.
+          </p>
+        </div>
+      )}
+
+      {/* Embedded Unified Modules (Role-Gated) */}
+      {isModuleAllowed && activeModule === 'products' && <ProductsPage />}
+      {isModuleAllowed && activeModule === 'customers' && <CustomersPage />}
+      {isModuleAllowed && activeModule === 'leads' && <LeadsPage />}
+      {isModuleAllowed && activeModule === 'opportunities' && <OpportunitiesPage />}
+      {isModuleAllowed && activeModule === 'quotations' && <QuotationsPage />}
+      {isModuleAllowed && activeModule === 'orders' && <OrdersPage />}
+      {isModuleAllowed && activeModule === 'approvals' && <ApprovalsPage />}
+      {isModuleAllowed && activeModule === 'finance' && <InvoicesPage />}
+      {isModuleAllowed && activeModule === 'logistics' && <ShipmentsPage />}
+      {isModuleAllowed && activeModule === 'commissions' && <CommissionsPage />}
     </div>
   );
 };

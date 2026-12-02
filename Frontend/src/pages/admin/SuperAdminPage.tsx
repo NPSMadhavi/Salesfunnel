@@ -3,6 +3,9 @@ import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import api from '../../services/api';
 import { DashboardPage } from '../reports/DashboardPage';
+import { RolePermissionsTab } from './RolePermissionsTab';
+import { AdminWarehouseStockTab } from './AdminWarehouseStockTab';
+import { InvoicesPage } from '../finance/InvoicesPage';
 import {
   LayoutDashboard,
   Users,
@@ -39,6 +42,8 @@ import {
   Check,
   Clock,
   Compass,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 
 type AdminTab =
@@ -46,11 +51,12 @@ type AdminTab =
   | 'employees'
   | 'customers'
   | 'products'
-  | 'assignments'
+  | 'warehouse-stock'
   | 'roles'
   | 'system'
   | 'pricing'
   | 'approvals'
+  | 'invoices'
   | 'finance'
   | 'payments'
   | 'commissions'
@@ -61,11 +67,12 @@ const TABS: { id: AdminTab; label: string; icon: React.ElementType }[] = [
   { id: 'employees', label: 'Employee Management', icon: Users },
   { id: 'customers', label: 'Customer Management', icon: Building2 },
   { id: 'products', label: 'Product Management', icon: Package },
-  { id: 'assignments', label: 'Product Assignment', icon: Link2 },
+  { id: 'warehouse-stock', label: 'Warehouse Stock', icon: Package },
   { id: 'roles', label: 'Role & Permissions', icon: Shield },
   { id: 'system', label: 'System Config', icon: Settings },
   { id: 'pricing', label: 'Pricing & Discount', icon: Percent },
   { id: 'approvals', label: 'Approval Rules', icon: CheckSquare },
+  { id: 'invoices', label: 'Invoices & Billing', icon: CreditCard },
   { id: 'payments', label: 'Payment Policies', icon: CreditCard },
   { id: 'commissions', label: 'Commission Config', icon: Award },
   { id: 'audit', label: 'Reports & Audit Logs', icon: FileText },
@@ -77,11 +84,66 @@ const renderCategory = (cat: any, fallback = 'Chemical') => {
   return String(cat);
 };
 
+interface ConfigFieldMeta {
+  label: string;
+  inputType: 'text' | 'select' | 'number' | 'boolean';
+  options?: string[];
+  min?: number;
+  max?: number;
+  step?: number;
+  unit?: string;
+}
+
+const CONFIG_FIELD_META: Record<string, ConfigFieldMeta> = {
+  // System Configuration
+  companyName: { label: 'Company Name', inputType: 'text' },
+  defaultCurrency: { label: 'Default Currency', inputType: 'select', options: ['SGD', 'USD', 'EUR', 'GBP', 'INR', 'MYR', 'AUD'] },
+  fiscalYearStart: {
+    label: 'Fiscal Year Start',
+    inputType: 'select',
+    options: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+  },
+  sessionTimeoutMinutes: { label: 'Session Timeout (Minutes)', inputType: 'number', min: 5, max: 1440, step: 1, unit: 'minutes' },
+  enforceMfaForAdmin: { label: 'Enforce MFA for Admin', inputType: 'boolean' },
+  maintenanceMode: { label: 'Maintenance Mode', inputType: 'boolean' },
+  // Pricing & Discount Configuration
+  maxSalesRepDiscountPercent: { label: 'Max Sales Rep Discount Percent', inputType: 'number', min: 0, max: 100, step: 0.5, unit: '%' },
+  maxSalesOpsDiscountPercent: { label: 'Max Sales Ops Discount Percent', inputType: 'number', min: 0, max: 100, step: 0.5, unit: '%' },
+  requireApprovalAboveDiscountPercent: { label: 'Require Approval Above Discount Percent', inputType: 'number', min: 0, max: 100, step: 0.5, unit: '%' },
+  autoValidateMarginFloorPercent: { label: 'Auto Validate Margin Floor Percent', inputType: 'number', min: 0, max: 100, step: 0.5, unit: '%' },
+  allowCustomPricingOverrides: { label: 'Allow Custom Pricing Overrides', inputType: 'boolean' },
+  // Payment Policies
+  defaultPaymentTermsDays: { label: 'Default Payment Terms (Days)', inputType: 'number', min: 0, max: 365, step: 1, unit: 'days' },
+  requireAdvancePaymentForNewCustomers: { label: 'Require Advance Payment for New Customers', inputType: 'boolean' },
+  advancePaymentPercent: { label: 'Advance Payment Percent', inputType: 'number', min: 0, max: 100, step: 1, unit: '%' },
+  overdueGracePeriodDays: { label: 'Overdue Grace Period (Days)', inputType: 'number', min: 0, max: 180, step: 1, unit: 'days' },
+  blockFulfillmentOnOverdue: { label: 'Block Fulfillment on Overdue', inputType: 'boolean' },
+  // Commission Configuration
+  baseCommissionRatePercent: { label: 'Base Commission Rate Percent', inputType: 'number', min: 0, max: 100, step: 0.1, unit: '%' },
+  tier1ThresholdAmount: { label: 'Tier 1 Threshold Amount', inputType: 'number', min: 0, step: 100 },
+  tier1BonusPercent: { label: 'Tier 1 Bonus Percent', inputType: 'number', min: 0, max: 100, step: 0.1, unit: '%' },
+  tier2ThresholdAmount: { label: 'Tier 2 Threshold Amount', inputType: 'number', min: 0, step: 100 },
+  tier2BonusPercent: { label: 'Tier 2 Bonus Percent', inputType: 'number', min: 0, max: 100, step: 0.1, unit: '%' },
+  eligibleOnStatus: { label: 'Eligible On Status', inputType: 'select', options: ['CLOSED', 'DELIVERED', 'PAID'] },
+  clawbackOnReturn: { label: 'Clawback on Return', inputType: 'boolean' },
+};
+
+const formatConfigLabel = (key: string): string => {
+  if (CONFIG_FIELD_META[key]) return CONFIG_FIELD_META[key].label;
+  return key
+    .replace(/([A-Z])/g, ' $1')
+    .replace(/^./, (c) => c.toUpperCase())
+    .trim();
+};
+
 export const SuperAdminPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = (searchParams.get('tab') as AdminTab) || 'employees';
   const setActiveTab = (tab: AdminTab) => setSearchParams({ tab });
   const [showCreateEmp, setShowCreateEmp] = React.useState(false);
+  const [expandedMatrixIds, setExpandedMatrixIds] = React.useState<Record<string, boolean>>({});
+  const toggleMatrixRow = (id: string) =>
+    setExpandedMatrixIds((prev) => ({ ...prev, [id]: !prev[id] }));
   const [newEmp, setNewEmp] = React.useState({
     email: '',
     password: '',
@@ -407,13 +469,87 @@ export const SuperAdminPage: React.FC = () => {
 
   const removeAssignmentMutation = useMutation({
     mutationFn: async (id: string) => api.delete(`/admin/product-assignments/${id}`),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['admin-assignments'] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-assignments'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-employees'] });
+    },
   });
+
+  const reviewAssignmentMutation = useMutation({
+    mutationFn: async ({ id, decision, remarks }: { id: string; decision: 'APPROVED' | 'REJECTED'; remarks?: string }) =>
+      api.patch(`/admin/product-assignments/${id}/review`, { decision, remarks }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-assignments'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-employees'] });
+    },
+  });
+
+  const [editingConfig, setEditingConfig] = React.useState<{
+    section: string;
+    sectionTitle: string;
+    key: string;
+    meta: ConfigFieldMeta;
+    currentValue: any;
+  } | null>(null);
+  const [configInputValue, setConfigInputValue] = React.useState<string>('');
+  const [configBoolValue, setConfigBoolValue] = React.useState<boolean>(false);
+  const [configInputError, setConfigInputError] = React.useState<string | null>(null);
 
   const updateConfigMutation = useMutation({
     mutationFn: async ({ section, payload }: { section: string; payload: any }) =>
       api.put(`/admin/configs/${section}`, payload),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['admin-configs'] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-configs'] });
+      queryClient.invalidateQueries({ queryKey: ['company-tax-config'] });
+    },
+    onError: (err: any) => {
+      showToast('error', err?.message || 'Failed to update configuration setting.');
+    },
+  });
+
+  const [isEditingCompanyTax, setIsEditingCompanyTax] = React.useState(false);
+  const [companyTaxForm, setCompanyTaxForm] = React.useState({
+    legalCompanyName: '',
+    companyDescription: '',
+    uen: '',
+    gstRegistrationNumber: '',
+    registeredAddress: '',
+    country: 'Singapore',
+    financeEmail: '',
+    salesEmail: '',
+    defaultCurrency: 'SGD',
+    gstRate: 9,
+  });
+  const [companyTaxFeedback, setCompanyTaxFeedback] = React.useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  const { data: companyTaxData } = useQuery({
+    queryKey: ['company-tax-config'],
+    queryFn: async () => (await api.get('/admin/company-config')) as any,
+  });
+  const companyTax = companyTaxData?.data;
+
+  const updateCompanyTaxMutation = useMutation({
+    mutationFn: async (payload: any) => api.put('/admin/company-config', payload),
+    onSuccess: (res: any) => {
+      queryClient.invalidateQueries({ queryKey: ['company-tax-config'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-configs'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-audit-logs'] });
+      setIsEditingCompanyTax(false);
+      const msg = res?.message || 'Company & Tax Information saved successfully.';
+      setCompanyTaxFeedback({
+        type: 'success',
+        message: msg,
+      });
+      showToast('success', msg);
+    },
+    onError: (err: any) => {
+      const msg = err?.response?.data?.message || err?.message || 'Failed to update Company & Tax Information.';
+      setCompanyTaxFeedback({
+        type: 'error',
+        message: msg,
+      });
+      showToast('error', msg);
+    },
   });
 
   const createCustomerMutation = useMutation({
@@ -510,47 +646,137 @@ export const SuperAdminPage: React.FC = () => {
   const auditLogs = auditData?.data || [];
   const overview = overviewData?.data || {};
 
+  const openConfigEditModal = (section: string, sectionTitle: string, key: string, currentValue: any) => {
+    const inferredType: ConfigFieldMeta['inputType'] =
+      typeof currentValue === 'boolean' ? 'boolean' : typeof currentValue === 'number' ? 'number' : 'text';
+    const meta: ConfigFieldMeta = CONFIG_FIELD_META[key] || {
+      label: formatConfigLabel(key),
+      inputType: inferredType,
+    };
+    setEditingConfig({ section, sectionTitle, key, meta, currentValue });
+    setConfigInputValue(String(currentValue ?? ''));
+    setConfigBoolValue(Boolean(currentValue));
+    setConfigInputError(null);
+  };
+
+  const handleSaveConfigModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingConfig) return;
+    const { section, key, meta } = editingConfig;
+    let parsedValue: any = configInputValue.trim();
+
+    if (meta.inputType === 'boolean') {
+      parsedValue = configBoolValue;
+    } else if (meta.inputType === 'number') {
+      const num = Number(configInputValue);
+      if (!configInputValue.trim() || !Number.isFinite(num)) {
+        setConfigInputError(`Please enter a valid number for ${meta.label}.`);
+        return;
+      }
+      if (meta.min !== undefined && num < meta.min) {
+        setConfigInputError(`${meta.label} must be at least ${meta.min}.`);
+        return;
+      }
+      if (meta.max !== undefined && num > meta.max) {
+        setConfigInputError(`${meta.label} cannot exceed ${meta.max}.`);
+        return;
+      }
+      parsedValue = num;
+    } else if (!parsedValue) {
+      setConfigInputError(`${meta.label} cannot be empty.`);
+      return;
+    }
+
+    try {
+      await updateConfigMutation.mutateAsync({
+        section,
+        payload: { [key]: parsedValue },
+      });
+      showToast('success', `${meta.label} updated successfully.`);
+      setEditingConfig(null);
+      setConfigInputError(null);
+    } catch (err: any) {
+      setConfigInputError(err?.message || `Failed to update ${meta.label}.`);
+    }
+  };
+
   const renderConfigEditor = (sectionKey: string, title: string) => {
     const sectionData = configs[sectionKey] || {};
     return (
       <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
-        <div className="flex items-center justify-between mb-4">
-          <h3 className="text-lg font-semibold text-slate-900">{title}</h3>
-          <span className="text-xs px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 font-medium">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 pb-4 border-b border-slate-100">
+          <h3 className="text-lg font-semibold text-slate-900 tracking-normal leading-snug">{title}</h3>
+          <span className="text-xs px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 font-medium w-fit">
             Centralized Policy
           </span>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {Object.entries(sectionData).map(([k, v]) => (
-            <div key={k} className="p-3 bg-slate-50 rounded-lg border border-slate-200 flex items-center justify-between">
-              <div>
-                <div className="text-xs font-medium text-slate-500 uppercase tracking-wider">{k}</div>
-                <div className="text-sm font-semibold text-slate-900 mt-0.5">{String(v)}</div>
+          {Object.entries(sectionData).map(([k, v]) => {
+            const label = formatConfigLabel(k);
+            const meta = CONFIG_FIELD_META[k];
+            const isBool = typeof v === 'boolean';
+            return (
+              <div
+                key={k}
+                className="p-4 bg-slate-50/80 rounded-lg border border-slate-200 flex items-center justify-between gap-4"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-600 tracking-normal leading-relaxed">
+                    {label}
+                  </div>
+                  <div className="text-sm font-semibold text-slate-900 mt-1 break-words">
+                    {isBool ? (
+                      <span className={v ? 'text-emerald-700' : 'text-slate-600'}>
+                        {v ? 'Enabled' : 'Disabled'}
+                      </span>
+                    ) : meta?.unit ? (
+                      `${String(v)} ${meta.unit}`
+                    ) : (
+                      String(v)
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  {isBool && (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(v)}
+                      aria-label={`Toggle ${label}`}
+                      disabled={updateConfigMutation.isPending}
+                      onClick={async () => {
+                        try {
+                          await updateConfigMutation.mutateAsync({
+                            section: sectionKey,
+                            payload: { [k]: !v },
+                          });
+                          showToast('success', `${label} ${!v ? 'enabled' : 'disabled'}.`);
+                        } catch {
+                          // error toast handled by mutation onError
+                        }
+                      }}
+                      className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                        v ? 'bg-emerald-600' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                          v ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openConfigEditModal(sectionKey, title, k, v)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-indigo-600 hover:bg-indigo-50 hover:border-indigo-200 transition-colors"
+                  >
+                    Edit
+                  </button>
+                </div>
               </div>
-              {typeof v === 'boolean' ? (
-                <button
-                  onClick={() => updateConfigMutation.mutate({ section: sectionKey, payload: { [k]: !v } })}
-                  className={`px-3 py-1 rounded text-xs font-medium ${v ? 'bg-emerald-600 text-white' : 'bg-slate-300 text-slate-700'
-                    }`}
-                >
-                  {v ? 'Enabled' : 'Disabled'}
-                </button>
-              ) : (
-                <button
-                  onClick={() => {
-                    const nextVal = window.prompt(`Update ${k}:`, String(v));
-                    if (nextVal !== null) {
-                      const parsed = typeof v === 'number' ? Number(nextVal) : nextVal;
-                      updateConfigMutation.mutate({ section: sectionKey, payload: { [k]: parsed } });
-                    }
-                  }}
-                  className="text-xs text-indigo-600 hover:underline font-medium"
-                >
-                  Edit
-                </button>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     );
@@ -560,12 +786,14 @@ export const SuperAdminPage: React.FC = () => {
     <div className="space-y-6">
       {/* Header */}
       <div className="bg-slate-900 text-white rounded-xl p-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <div>
-          <span className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+        <div className="space-y-1.5">
+          <span className="text-xs font-semibold uppercase tracking-wide text-amber-400">
             Super Admin Administration Area
           </span>
-          <h1 className="text-2xl font-bold mt-1">Enterprise Governance & Configuration</h1>
-          <p className="text-sm text-slate-300 mt-1">
+          <h1 className="text-2xl font-bold text-white tracking-normal leading-snug">
+            Enterprise Governance &amp; Configuration
+          </h1>
+          <p className="text-sm text-slate-300 leading-relaxed">
             Centralized control for employees, product assignments, roles, policies, and audit logs.
           </p>
         </div>
@@ -1005,7 +1233,7 @@ export const SuperAdminPage: React.FC = () => {
                 <Shield className="w-3.5 h-3.5" />
                 <span>Created by Super Admin</span>
                 <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${customerCreatorFilter === 'SUPER_ADMIN' ? 'bg-purple-900 text-purple-200' : 'bg-purple-200 text-purple-800'}`}>
-                  {customers.filter((c: any) => c.assignedUser?.role === 'SUPER_ADMIN').length}
+                  {customers.filter((c: any) => Boolean(c.createdBySuperAdmin ?? (c.assignedUser?.role === 'SUPER_ADMIN'))).length}
                 </span>
               </button>
 
@@ -1020,7 +1248,7 @@ export const SuperAdminPage: React.FC = () => {
                 <UserCheck className="w-3.5 h-3.5" />
                 <span>Created by Employees</span>
                 <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${customerCreatorFilter === 'EMPLOYEE' ? 'bg-emerald-900 text-emerald-200' : 'bg-emerald-200 text-emerald-800'}`}>
-                  {customers.filter((c: any) => c.assignedUser?.role !== 'SUPER_ADMIN').length}
+                  {customers.filter((c: any) => !(c.createdBySuperAdmin ?? (c.assignedUser?.role === 'SUPER_ADMIN'))).length}
                 </span>
               </button>
             </div>
@@ -1038,7 +1266,7 @@ export const SuperAdminPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Secondary Dropdown Filters for Employee & Product */}
+          {/* Secondary Dropdown Filter for Sales Employees */}
           <div className="flex flex-wrap items-center gap-3 pt-1 text-xs">
             <div className="flex items-center gap-1.5">
               <span className="text-slate-500 font-medium">Filter by Employee:</span>
@@ -1047,39 +1275,24 @@ export const SuperAdminPage: React.FC = () => {
                 onChange={(e) => setCustomerEmployeeFilter(e.target.value)}
                 className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 font-medium focus:outline-none focus:ring-1 focus:ring-emerald-500"
               >
-                <option value="ALL">All Employees & Admins</option>
-                {employees.map((emp: any) => (
-                  <option key={emp.id} value={emp.id}>
-                    {emp.name} ({emp.role})
-                  </option>
-                ))}
+                <option value="ALL">All Sales Employees</option>
+                {employees
+                  .filter((emp: any) => emp.role === 'SALES_EMPLOYEE')
+                  .map((emp: any) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.name} ({emp.role})
+                    </option>
+                  ))}
               </select>
             </div>
 
-            <div className="flex items-center gap-1.5">
-              <span className="text-slate-500 font-medium">Filter by Product:</span>
-              <select
-                value={customerProductFilter}
-                onChange={(e) => setCustomerProductFilter(e.target.value)}
-                className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 font-medium focus:outline-none focus:ring-1 focus:ring-emerald-500"
-              >
-                <option value="ALL">All Products</option>
-                {products.map((prod: any) => (
-                  <option key={prod.id} value={prod.id}>
-                    {prod.name} ({prod.sku})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {(customerEmployeeFilter !== 'ALL' || customerProductFilter !== 'ALL' || customerCreatorFilter !== 'ALL' || customerSearch) && (
+            {(customerEmployeeFilter !== 'ALL' || customerCreatorFilter !== 'ALL' || customerSearch) && (
               <button
                 type="button"
                 onClick={() => {
                   setCustomerSearch('');
                   setCustomerCreatorFilter('ALL');
                   setCustomerEmployeeFilter('ALL');
-                  setCustomerProductFilter('ALL');
                 }}
                 className="text-xs text-slate-500 hover:text-rose-600 underline"
               >
@@ -1105,22 +1318,20 @@ export const SuperAdminPage: React.FC = () => {
                   p.sku?.toLowerCase().includes(searchLower)
                 );
 
-              const isSuperAdmin = cust.assignedUser?.role === 'SUPER_ADMIN';
+              const isCreatedBySuperAdmin = Boolean(
+                cust.createdBySuperAdmin ?? (cust.assignedUser?.role === 'SUPER_ADMIN')
+              );
               const matchesCreator =
                 customerCreatorFilter === 'ALL'
                   ? true
                   : customerCreatorFilter === 'SUPER_ADMIN'
-                    ? isSuperAdmin
-                    : !isSuperAdmin;
+                    ? isCreatedBySuperAdmin
+                    : !isCreatedBySuperAdmin;
 
               const matchesEmployee =
                 customerEmployeeFilter === 'ALL' || cust.assignedUserId === customerEmployeeFilter;
 
-              const matchesProduct =
-                customerProductFilter === 'ALL' ||
-                cust.assignedProducts?.some((p: any) => p.id === customerProductFilter);
-
-              return matchesSearch && matchesCreator && matchesEmployee && matchesProduct;
+              return matchesSearch && matchesCreator && matchesEmployee;
             });
 
             if (isCustomersLoading) {
@@ -1165,7 +1376,6 @@ export const SuperAdminPage: React.FC = () => {
                       <th className="px-4 py-3">Primary Contact</th>
                       <th className="px-4 py-3">Location & UEN / GST Reg No</th>
                       <th className="px-4 py-3">Assigned Employee</th>
-                      <th className="px-4 py-3">Assigned Products</th>
                       <th className="px-4 py-3">Status</th>
                       <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
@@ -1250,7 +1460,6 @@ export const SuperAdminPage: React.FC = () => {
                             ) : (
                               <div className="flex flex-col items-start gap-1">
                                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                                  <UserCheck className="w-3 h-3 text-emerald-600" />
                                   Sales Employee
                                 </span>
                                 <span className="text-xs font-semibold text-slate-800 pl-0.5">
@@ -1261,47 +1470,6 @@ export const SuperAdminPage: React.FC = () => {
                                     {cust.assignedUser.email}
                                   </span>
                                 )}
-                              </div>
-                            )}
-                          </td>
-
-                          {/* Assigned Products */}
-                          <td className="px-4 py-3">
-                            {cust.assignedProducts && cust.assignedProducts.length > 0 ? (
-                              <div className="space-y-1.5 max-w-[260px]">
-                                <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto pr-1">
-                                  {cust.assignedProducts.map((p: any) => (
-                                    <span
-                                      key={p.id}
-                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200"
-                                      title={`${p.name} (${p.sku}) - ${renderCategory(p.category, 'Chemical')}`}
-                                    >
-                                      <Package className="w-2.5 h-2.5 text-emerald-600 shrink-0" />
-                                      <span className="truncate max-w-[120px]">{p.name}</span>
-                                      <span className="text-[9px] text-emerald-600 font-mono">({p.sku})</span>
-                                    </span>
-                                  ))}
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => openAssignModal(cust)}
-                                  className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 hover:underline flex items-center gap-1 mt-0.5"
-                                >
-                                  <Package className="w-3 h-3 text-emerald-600" />
-                                  <span>Manage Allocation ({cust.assignedProducts.length})</span>
-                                </button>
-                              </div>
-                            ) : (
-                              <div className="flex flex-col items-start gap-1">
-                                <span className="text-[11px] text-slate-400 italic">No products assigned</span>
-                                <button
-                                  type="button"
-                                  onClick={() => openAssignModal(cust)}
-                                  className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-200 border border-slate-200 transition-colors flex items-center gap-1"
-                                >
-                                  <Plus className="w-2.5 h-2.5" />
-                                  <span>Assign Products</span>
-                                </button>
                               </div>
                             )}
                           </td>
@@ -1693,21 +1861,24 @@ export const SuperAdminPage: React.FC = () => {
                       <span>Account Creator / Assignee</span>
                     </label>
                     <select
+                      required
                       value={newCustomer.assignedUserId}
                       onChange={(e) => setNewCustomer({ ...newCustomer, assignedUserId: e.target.value })}
                       className="w-full px-3 py-2 bg-white border border-emerald-300 rounded-lg text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                     >
-                      <option value="">Super Admin (Direct Administration)</option>
+                      <option value="" disabled>
+                        Select Sales Employee...
+                      </option>
                       {employees
-                        .filter((emp: any) => emp.status === 'ACTIVE')
+                        .filter((emp: any) => emp.status === 'ACTIVE' && emp.role === 'SALES_EMPLOYEE')
                         .map((emp: any) => (
                           <option key={emp.id} value={emp.id}>
-                            Employee: {emp.name} ({emp.role} - {emp.email})
+                            {emp.name} ({emp.email})
                           </option>
                         ))}
                     </select>
                     <p className="text-[11px] text-emerald-800">
-                      If left as Super Admin, the customer will be clearly marked as created by Super Admin. If assigned to an employee, that employee will own the customer record.
+                      Assign this commercial customer account to an active Sales Employee.
                     </p>
                   </div>
 
@@ -1871,61 +2042,6 @@ export const SuperAdminPage: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Product Assignment (Allocate Products to Customer & Employee) */}
-                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/80 space-y-2">
-                    <label className="block text-xs font-bold text-slate-800 flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <Package className="w-4 h-4 text-emerald-600" />
-                        <span>Assign Products to Customer</span>
-                      </div>
-                      <span className="text-[11px] font-normal text-slate-500">
-                        {newCustomer.assignedProductIds.length} selected
-                      </span>
-                    </label>
-                    <p className="text-[11px] text-slate-500">
-                      Select which products are allocated to this customer. These will also be authorized for the assigned employee.
-                    </p>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-40 overflow-y-auto pt-1">
-                      {products.map((prod: any) => {
-                        const isChecked = newCustomer.assignedProductIds.includes(prod.id);
-                        return (
-                          <label
-                            key={prod.id}
-                            className={`flex items-start gap-2 p-2 rounded-lg border text-xs cursor-pointer transition-colors ${isChecked
-                                ? 'bg-emerald-50 border-emerald-300 text-emerald-950 font-medium'
-                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                              }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              onChange={(e) => {
-                                if (e.target.checked) {
-                                  setNewCustomer({
-                                    ...newCustomer,
-                                    assignedProductIds: [...newCustomer.assignedProductIds, prod.id],
-                                  });
-                                } else {
-                                  setNewCustomer({
-                                    ...newCustomer,
-                                    assignedProductIds: newCustomer.assignedProductIds.filter((id: string) => id !== prod.id),
-                                  });
-                                }
-                              }}
-                              className="mt-0.5 rounded text-emerald-600 focus:ring-emerald-500"
-                            />
-                            <div className="leading-tight">
-                              <div>{prod.name}</div>
-                              <div className="text-[10px] text-slate-500 font-mono">
-                                {prod.sku} • ${Number(prod.basePrice || 0).toFixed(2)}
-                              </div>
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-
                   {/* Modal Action Buttons */}
                   <div className="pt-4 border-t border-slate-100 flex justify-end gap-2">
                     <button
@@ -2014,16 +2130,19 @@ export const SuperAdminPage: React.FC = () => {
                       <span>Assigned Employee</span>
                     </label>
                     <select
+                      required
                       value={selectedEmployeeId}
                       onChange={(e) => setSelectedEmployeeId(e.target.value)}
                       className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                     >
-                      <option value="">Super Admin (Direct Administration)</option>
+                      <option value="" disabled>
+                        Select Sales Employee...
+                      </option>
                       {employees
-                        .filter((emp: any) => emp.status === 'ACTIVE')
+                        .filter((emp: any) => emp.status === 'ACTIVE' && emp.role === 'SALES_EMPLOYEE')
                         .map((emp: any) => (
                           <option key={emp.id} value={emp.id}>
-                            Employee: {emp.name} ({emp.role} - {emp.email})
+                            {emp.name} ({emp.email})
                           </option>
                         ))}
                     </select>
@@ -2502,94 +2621,305 @@ export const SuperAdminPage: React.FC = () => {
         </div>
       )}
 
-      {/* 3. Product Assignment */}
-      {activeTab === 'assignments' && (
-        <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
-          <h2 className="text-lg font-semibold text-slate-900">Product Assignment</h2>
-          <div className="flex flex-wrap gap-3">
-            <select
-              value={assignForm.employeeId}
-              onChange={(e) => setAssignForm({ ...assignForm, employeeId: e.target.value })}
-              className="px-3 py-2 border rounded-lg text-sm"
-            >
-              <option value="">Select Employee...</option>
-              {employees.map((e: any) => (
-                <option key={e.id} value={e.id}>
-                  {e.name || e.email} ({e.role})
-                </option>
-              ))}
-            </select>
-            <select
-              value={assignForm.productId}
-              onChange={(e) => setAssignForm({ ...assignForm, productId: e.target.value })}
-              className="px-3 py-2 border rounded-lg text-sm"
-            >
-              <option value="">Select Product...</option>
-              {products.map((p: any) => (
-                <option key={p.id} value={p.id}>
-                  {p.sku} - {p.name}
-                </option>
-              ))}
-            </select>
-            <button
-              onClick={() =>
-                assignForm.employeeId &&
-                assignForm.productId &&
-                assignProductMutation.mutate(assignForm)
-              }
-              className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium"
-            >
-              Assign Eligible Product
-            </button>
-          </div>
-          <div className="divide-y divide-slate-100">
-            {assignments.map((a: any) => (
-              <div key={a.id} className="py-2.5 flex items-center justify-between text-sm">
-                <div>
-                  <span className="font-medium">{a.employee?.name || a.employee?.email}</span>
-                  <span className="mx-2 text-slate-400">→</span>
-                  <span className="text-indigo-700 font-medium">
-                    {a.product?.sku} ({a.product?.name})
-                  </span>
-                </div>
-                <button
-                  onClick={() => removeAssignmentMutation.mutate(a.id)}
-                  className="text-xs text-rose-600 hover:underline"
-                >
-                  Remove
-                </button>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
       {/* 4. Role & Permission Management */}
-      {activeTab === 'roles' && (
-        <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
-          <h2 className="text-lg font-semibold text-slate-900">Role & Permission Management</h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {Object.entries(roles).map(([roleName, perms]: [string, any]) => (
-              <div key={roleName} className="p-4 rounded-lg border border-slate-200 bg-slate-50">
-                <div className="font-semibold text-slate-900 mb-2">{roleName}</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {(perms || []).map((perm: string) => (
-                    <span
-                      key={perm}
-                      className="px-2 py-0.5 rounded bg-white border border-slate-200 text-xs text-slate-700"
-                    >
-                      {perm}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      {activeTab === 'roles' && <RolePermissionsTab />}
 
       {/* 5-9. Configurations */}
-      {activeTab === 'system' && renderConfigEditor('system', 'System Configuration')}
+      {activeTab === 'system' && (
+        <div className="space-y-6">
+          {renderConfigEditor('system', 'System Configuration')}
+
+          {/* Centralized Company & Tax Information */}
+          <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 pb-4 border-b border-slate-100">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-lg font-semibold text-slate-900">Company & Tax Information</h3>
+                  <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium border border-emerald-200">
+                    IRAS / Document Master
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-1">
+                  Centralized legal profile, Singapore GST registration, contact emails, and currency defaults used on Commercial Quotations and Tax Invoices.
+                </p>
+              </div>
+              {!isEditingCompanyTax && companyTax && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompanyTaxFeedback(null);
+                    setCompanyTaxForm({
+                      legalCompanyName: companyTax.legalCompanyName || '',
+                      companyDescription: companyTax.companyDescription || '',
+                      uen: companyTax.uen || '',
+                      gstRegistrationNumber: companyTax.gstRegistrationNumber || '',
+                      registeredAddress: companyTax.registeredAddress || '',
+                      country: companyTax.country || 'Singapore',
+                      financeEmail: companyTax.financeEmail || '',
+                      salesEmail: companyTax.salesEmail || '',
+                      defaultCurrency: companyTax.defaultCurrency || 'SGD',
+                      gstRate: Number(companyTax.gstRate ?? 9),
+                    });
+                    setIsEditingCompanyTax(true);
+                  }}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold transition-colors shadow-sm"
+                >
+                  Edit Configuration
+                </button>
+              )}
+            </div>
+
+            {companyTaxFeedback && (
+              <div
+                className={`mb-4 px-4 py-3 rounded-lg text-xs font-medium border ${
+                  companyTaxFeedback.type === 'success'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-red-50 text-red-800 border-red-200'
+                }`}
+              >
+                {companyTaxFeedback.message}
+              </div>
+            )}
+
+            {!isEditingCompanyTax ? (
+              <div className="space-y-6">
+                {/* A. Legal Company Information */}
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
+                    A. Legal Company Information
+                  </h4>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                      <div className="text-[11px] font-medium text-slate-500 uppercase">Legal Company Name</div>
+                      <div className="text-sm font-semibold text-slate-900 mt-0.5">{companyTax?.legalCompanyName || '—'}</div>
+                    </div>
+                    <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                      <div className="text-[11px] font-medium text-slate-500 uppercase">Country</div>
+                      <div className="text-sm font-semibold text-slate-900 mt-0.5">{companyTax?.country || '—'}</div>
+                    </div>
+                    <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                      <div className="text-[11px] font-medium text-slate-500 uppercase">UEN (Unique Entity Number)</div>
+                      <div className="text-sm font-mono font-semibold text-slate-900 mt-0.5">{companyTax?.uen || '—'}</div>
+                    </div>
+                    <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                      <div className="text-[11px] font-medium text-slate-500 uppercase">GST Registration Number</div>
+                      <div className="text-sm font-mono font-semibold text-slate-900 mt-0.5">{companyTax?.gstRegistrationNumber || '—'}</div>
+                    </div>
+                    <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 md:col-span-2">
+                      <div className="text-[11px] font-medium text-slate-500 uppercase">Registered Address</div>
+                      <div className="text-sm font-semibold text-slate-900 mt-0.5">
+                        {companyTax?.registeredAddress ? (
+                          companyTax.registeredAddress
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 text-amber-700 bg-amber-50 px-2.5 py-0.5 rounded border border-amber-200 text-xs">
+                            Super Admin confirmation required — click Edit Configuration to enter registered address
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* B. Business Contact Information */}
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
+                    B. Business Contact Information
+                  </h4>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                      <div className="text-[11px] font-medium text-slate-500 uppercase">Finance Email (Tax Invoices)</div>
+                      <div className="text-sm font-semibold text-slate-900 mt-0.5">{companyTax?.financeEmail || '—'}</div>
+                    </div>
+                    <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                      <div className="text-[11px] font-medium text-slate-500 uppercase">Sales Email (Quotations)</div>
+                      <div className="text-sm font-semibold text-slate-900 mt-0.5">{companyTax?.salesEmail || '—'}</div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* C. Financial & Tax Configuration */}
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
+                    C. Financial & Tax Configuration
+                  </h4>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                      <div className="text-[11px] font-medium text-slate-500 uppercase">Default Currency</div>
+                      <div className="text-sm font-semibold text-slate-900 mt-0.5">{companyTax?.defaultCurrency || 'SGD'}</div>
+                    </div>
+                    <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                      <div className="text-[11px] font-medium text-slate-500 uppercase">GST Rate (%)</div>
+                      <div className="text-sm font-semibold text-slate-900 mt-0.5">{Number(companyTax?.gstRate ?? 9)}%</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setCompanyTaxFeedback(null);
+                  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+                  if (!companyTaxForm.legalCompanyName.trim() || !companyTaxForm.uen.trim() || !companyTaxForm.gstRegistrationNumber.trim() || !companyTaxForm.registeredAddress.trim() || !companyTaxForm.country.trim()) {
+                    setCompanyTaxFeedback({ type: 'error', message: 'All legal company fields including Registered Address are mandatory.' });
+                    return;
+                  }
+                  if (!emailRegex.test(companyTaxForm.financeEmail.trim()) || !emailRegex.test(companyTaxForm.salesEmail.trim())) {
+                    setCompanyTaxFeedback({ type: 'error', message: 'Please enter valid Finance and Sales email addresses.' });
+                    return;
+                  }
+                  const rate = Number(companyTaxForm.gstRate);
+                  if (Number.isNaN(rate) || rate < 0 || rate > 100) {
+                    setCompanyTaxFeedback({ type: 'error', message: 'GST Rate must be a valid percentage between 0 and 100.' });
+                    return;
+                  }
+                  updateCompanyTaxMutation.mutate({
+                    ...companyTaxForm,
+                    legalCompanyName: companyTaxForm.legalCompanyName.trim(),
+                    companyDescription: companyTaxForm.companyDescription.trim(),
+                    uen: companyTaxForm.uen.trim(),
+                    gstRegistrationNumber: companyTaxForm.gstRegistrationNumber.trim(),
+                    registeredAddress: companyTaxForm.registeredAddress.trim(),
+                    country: companyTaxForm.country.trim(),
+                    financeEmail: companyTaxForm.financeEmail.trim(),
+                    salesEmail: companyTaxForm.salesEmail.trim(),
+                    gstRate: rate,
+                  });
+                }}
+                className="space-y-5"
+              >
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Legal Company Name *</label>
+                    <input
+                      type="text"
+                      required
+                      value={companyTaxForm.legalCompanyName}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, legalCompanyName: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Country *</label>
+                    <input
+                      type="text"
+                      required
+                      value={companyTaxForm.country}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, country: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">UEN (Unique Entity Number) *</label>
+                    <input
+                      type="text"
+                      required
+                      value={companyTaxForm.uen}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, uen: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">GST Registration Number *</label>
+                    <input
+                      type="text"
+                      required
+                      value={companyTaxForm.gstRegistrationNumber}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, gstRegistrationNumber: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Registered Address *</label>
+                    <textarea
+                      required
+                      rows={2}
+                      placeholder="Enter official registered company address"
+                      value={companyTaxForm.registeredAddress}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, registeredAddress: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Company Description (Quotations Header)</label>
+                    <input
+                      type="text"
+                      value={companyTaxForm.companyDescription}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, companyDescription: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Finance Email *</label>
+                    <input
+                      type="email"
+                      required
+                      value={companyTaxForm.financeEmail}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, financeEmail: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Sales Email *</label>
+                    <input
+                      type="email"
+                      required
+                      value={companyTaxForm.salesEmail}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, salesEmail: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Default Currency *</label>
+                    <select
+                      value={companyTaxForm.defaultCurrency}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, defaultCurrency: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                    >
+                      {['SGD', 'USD', 'EUR', 'GBP', 'MYR', 'INR', 'AUD', 'JPY', 'CNY'].map((c) => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">GST Rate (%) *</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      max="100"
+                      required
+                      value={companyTaxForm.gstRate}
+                      onChange={(e) => setCompanyTaxForm({ ...companyTaxForm, gstRate: Number(e.target.value) })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsEditingCompanyTax(false);
+                      setCompanyTaxFeedback(null);
+                    }}
+                    className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={updateCompanyTaxMutation.isPending}
+                    className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
+                  >
+                    {updateCompanyTaxMutation.isPending ? 'Saving...' : 'Save Configuration'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
       {activeTab === 'pricing' && renderConfigEditor('pricing', 'Pricing & Discount Configuration')}
       {/* 5. Approval Rules, Territory & Quota Governance */}
       {activeTab === 'approvals' && (() => {
@@ -2746,16 +3076,16 @@ export const SuperAdminPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Employees Table */}
-              <div className="overflow-x-auto border border-slate-200 rounded-lg">
+              {/* Employees Table (Compact Expandable Matrix) */}
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
                 <table className="w-full text-sm text-left">
-                  <thead className="bg-slate-50 text-slate-600 uppercase text-[11px] font-semibold border-b border-slate-200">
+                  <thead className="bg-slate-50 text-slate-600 text-xs font-semibold border-b border-slate-200">
                     <tr>
-                      <th className="px-4 py-3">Salesperson (Employee Info)</th>
-                      <th className="px-4 py-3">Selected Products (Product Info)</th>
+                      <th className="w-10 px-3 py-3"></th>
+                      <th className="px-4 py-3">Salesperson</th>
                       <th className="px-4 py-3">Territory</th>
                       <th className="px-4 py-3">Quota (Sales Target)</th>
-                      <th className="px-4 py-3">Approved</th>
+                      <th className="px-4 py-3">Status</th>
                       <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
@@ -2769,210 +3099,303 @@ export const SuperAdminPage: React.FC = () => {
                       const progress = Math.min(100, Math.round((totalSales / monthlyQuota) * 100));
                       const isApproved = emp.isApproved !== undefined ? emp.isApproved : !hasTerritoryOverlap;
                       const assignedProductsList = emp.assignedProducts || [];
+                      const isExpanded = !!expandedMatrixIds[emp.id];
 
                       return (
-                        <tr key={emp.id} className="hover:bg-slate-50 transition-colors">
-                          {/* 1. Employee Info */}
-                          <td className="px-4 py-3">
-                            <div className="flex items-center gap-2.5">
-                              <div className="w-9 h-9 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center text-xs shrink-0">
-                                {emp.name?.slice(0, 2).toUpperCase() || 'EM'}
-                              </div>
-                              <div>
-                                <div className="font-semibold text-slate-900 leading-tight">{emp.name}</div>
-                                <div className="text-[11px] text-slate-500 mt-0.5">{emp.email}</div>
-                                <div className="flex items-center gap-1.5 mt-1">
-                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-mono font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                        <React.Fragment key={emp.id}>
+                          {/* Compact Summary Row */}
+                          <tr
+                            onClick={() => toggleMatrixRow(emp.id)}
+                            className={`cursor-pointer transition-colors ${
+                              isExpanded ? 'bg-indigo-50/40' : 'hover:bg-slate-50/80'
+                            }`}
+                          >
+                            <td className="px-3 py-3 text-slate-400">
+                              {isExpanded ? (
+                                <ChevronDown className="w-4 h-4 text-indigo-600" />
+                              ) : (
+                                <ChevronRight className="w-4 h-4" />
+                              )}
+                            </td>
+
+                            <td className="px-4 py-3">
+                              <div className="flex items-center gap-2.5">
+                                <div className="w-8 h-8 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center text-xs shrink-0">
+                                  {emp.name?.slice(0, 2).toUpperCase() || 'EM'}
+                                </div>
+                                <div>
+                                  <div className="font-semibold text-slate-900 text-xs leading-tight">{emp.name}</div>
+                                  <div className="text-[10px] font-mono text-slate-400 mt-0.5">
                                     {emp.employeeId || 'EMP'}
-                                  </span>
-                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                    <CheckCircle2 className="w-2.5 h-2.5 text-emerald-600" />
-                                    Provisioned
-                                  </span>
+                                  </div>
                                 </div>
                               </div>
-                            </div>
-                          </td>
+                            </td>
 
-                          {/* 2. Selected Products (Product Info) */}
-                          <td className="px-4 py-3">
-                            <div className="space-y-1.5 max-w-[260px]">
-                              {assignedProductsList.length > 0 ? (
-                                <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto pr-1">
-                                  {assignedProductsList.map((ap: any) => {
-                                    const prod = ap.product || ap;
-                                    // Count how many employees selected this product
-                                    const coSelectedReps = employees.filter((e: any) =>
-                                      e.assignedProducts?.some((p: any) => (p.product?.id || p.productId || p.id) === prod.id)
-                                    );
-                                    const isCoSelected = coSelectedReps.length > 1;
-
-                                    return (
-                                      <div
-                                        key={prod.id}
-                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-900 border border-indigo-200"
-                                        title={`${prod.name} (${prod.sku}) - Non-exclusive interest`}
-                                      >
-                                        <Package className="w-2.5 h-2.5 text-indigo-600 shrink-0" />
-                                        <span className="truncate max-w-[90px]">{prod.name}</span>
-                                        {isCoSelected && (
-                                          <span className="px-1 rounded text-[8px] font-bold bg-purple-100 text-purple-700" title={`Selected by ${coSelectedReps.length} salespeople`}>
-                                            {coSelectedReps.length} reps
-                                          </span>
-                                        )}
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              ) : (
-                                <div className="text-[11px] text-amber-600 font-medium italic flex items-center gap-1">
-                                  <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
-                                  <span>No active product selection (Min 1 required)</span>
-                                </div>
-                              )}
-
-                              <div className="flex items-center justify-between text-[10px] text-slate-500 pt-0.5">
-                                <span className="font-medium text-slate-600">
-                                  Active: <strong>{assignedProductsList.length}</strong> / 3 (Non-Exclusive)
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEmployeeProductModalTarget(emp);
-                                    setSelectedProductIdsForEmp(
-                                      assignedProductsList.map((ap: any) => ap.product?.id || ap.productId || ap.id)
-                                    );
-                                    setProductSearchTerm('');
-                                  }}
-                                  className="text-indigo-600 hover:text-indigo-800 font-semibold underline"
-                                >
-                                  Manage Products
-                                </button>
-                              </div>
-                            </div>
-                          </td>
-
-                          {/* 3. Territory */}
-                          <td className="px-4 py-3 text-xs">
-                            <div className="space-y-1.5 max-w-[200px]">
-                              <div className="inline-flex items-center gap-1.5 font-bold text-slate-900 px-2 py-0.5 rounded-lg bg-slate-100 border border-slate-200">
-                                <Globe className="w-3.5 h-3.5 text-slate-600" />
+                            <td className="px-4 py-3">
+                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200">
+                                <Globe className="w-3.5 h-3.5 text-slate-500" />
                                 <span>{emp.territory || 'Global'}</span>
-                              </div>
+                              </span>
+                            </td>
 
-                              {hasTerritoryOverlap ? (
-                                <div className="p-1.5 rounded-md bg-amber-50 border border-amber-200 text-[10px] text-amber-900 leading-tight">
-                                  <div className="font-bold flex items-center gap-1">
-                                    <AlertTriangle className="w-3 h-3 text-amber-600" />
-                                    <span>Same-Territory Overlap ({repsInSameTerritory.length} Reps)</span>
-                                  </div>
-                                  <div className="text-[9px] text-amber-700 mt-0.5">
-                                    Super Admin approval mandatory for all orders in {emp.territory}.
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                                  <Check className="w-3 h-3 text-emerald-600" />
-                                  <span>Exclusive Territory</span>
-                                </div>
-                              )}
-
-                              <div className="text-[10px] text-slate-500">
-                                Conflict Rule: Gate Active
-                              </div>
-                            </div>
-                          </td>
-
-                          {/* 4. Quota (Sales Target) */}
-                          <td className="px-4 py-3 text-xs">
-                            <div className="space-y-1.5 min-w-[150px]">
-                              <div className="flex items-center justify-between text-xs">
-                                <span className="font-bold text-slate-900">
+                            <td className="px-4 py-3">
+                              <div className="flex items-center gap-3 min-w-[190px]">
+                                <span className="font-bold text-slate-900 text-xs whitespace-nowrap">
                                   {currency} {Number(monthlyQuota).toLocaleString()}
                                 </span>
-                                <span className="text-[10px] text-slate-500">Target / Mo</span>
+                                <div className="flex-1 bg-slate-100 rounded-full h-1.5 overflow-hidden border border-slate-200">
+                                  <div
+                                    className={`h-full rounded-full ${
+                                      progress >= 100 ? 'bg-emerald-500' : progress >= 50 ? 'bg-teal-500' : 'bg-amber-500'
+                                    }`}
+                                    style={{ width: `${progress}%` }}
+                                  />
+                                </div>
+                                <span className="text-xs font-bold text-slate-700 w-8 text-right">{progress}%</span>
                               </div>
+                            </td>
 
-                              <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden border border-slate-200">
-                                <div
-                                  className={`h-full rounded-full transition-all ${
-                                    progress >= 100 ? 'bg-emerald-500' : progress >= 50 ? 'bg-teal-500' : 'bg-amber-500'
-                                  }`}
-                                  style={{ width: `${progress}%` }}
-                                />
-                              </div>
-
-                              <div className="flex items-center justify-between text-[10px] text-slate-500">
-                                <span>Sales: {currency} {Number(totalSales).toLocaleString()}</span>
-                                <span className="font-bold text-slate-800">{progress}%</span>
-                              </div>
-                            </div>
-                          </td>
-
-                          {/* 5. Approved (Super Admin Approval) */}
-                          <td className="px-4 py-3 text-xs">
-                            <div className="space-y-1.5">
+                            <td className="px-4 py-3">
                               {isApproved ? (
-                                <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
                                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                                   <span>Approved</span>
-                                </div>
+                                </span>
                               ) : (
-                                <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-200">
                                   <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                                   <span>Approval Required</span>
-                                </div>
+                                </span>
                               )}
+                            </td>
 
-                              <div className="flex items-center gap-1.5 pt-0.5">
-                                <button
-                                  type="button"
-                                  disabled={updateEmployeeMutation.isPending}
-                                  onClick={() =>
-                                    updateEmployeeMutation.mutate({
-                                      id: emp.id,
-                                      data: { isApproved: !isApproved, approved: !isApproved },
-                                    })
-                                  }
-                                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
-                                    isApproved
-                                      ? 'bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200'
-                                      : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                  }`}
-                                >
-                                  {isApproved ? 'Revoke Approval' : 'Approve Now'}
-                                </button>
-                              </div>
-
-                              <div className="text-[9px] text-slate-400">
-                                {isApproved ? 'Super Admin sign-off active' : 'Awaiting Super Admin authorization'}
-                              </div>
-                            </div>
-                          </td>
-
-                          {/* 6. Actions */}
-                          <td className="px-4 py-3 text-right whitespace-nowrap">
-                            <div className="flex items-center justify-end gap-1.5">
+                            <td className="px-4 py-3 text-right whitespace-nowrap">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setQuotaConfigTarget(emp);
-                                  setQuotaEditForm({
-                                    territory: emp.territory || 'India',
-                                    monthlyQuota: monthlyQuota,
-                                    currency: currency,
-                                    isApproved: isApproved,
-                                  });
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleMatrixRow(emp.id);
                                 }}
-                                className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-xs font-semibold transition-colors border border-indigo-200 flex items-center gap-1"
-                                title="Configure Quota, Territory & Approval"
+                                className={`inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                                  isExpanded
+                                    ? 'bg-white text-indigo-700 border-indigo-400 shadow-xs'
+                                    : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300 hover:text-indigo-700'
+                                }`}
                               >
-                                <Pencil className="w-3.5 h-3.5" />
-                                <span>Configure</span>
+                                <span>{isExpanded ? 'Hide Details' : 'View Details'}</span>
+                                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
                               </button>
-                            </div>
-                          </td>
-                        </tr>
+                            </td>
+                          </tr>
+
+                          {/* Expanded Detail Row */}
+                          {isExpanded && (
+                            <tr className="bg-indigo-50/30">
+                              <td colSpan={6} className="px-5 py-4 border-t border-indigo-100">
+                                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-6 gap-4 items-start text-xs">
+                                  {/* 1. Employee Info */}
+                                  <div className="space-y-1">
+                                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                      Salesperson (Employee Info)
+                                    </div>
+                                    <div className="flex items-center gap-2.5 pt-1">
+                                      <div className="w-9 h-9 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center text-xs shrink-0">
+                                        {emp.name?.slice(0, 2).toUpperCase() || 'EM'}
+                                      </div>
+                                      <div>
+                                        <div className="font-semibold text-slate-900">{emp.name}</div>
+                                        <div className="text-[11px] text-slate-500">{emp.email}</div>
+                                        <div className="flex items-center gap-1.5 mt-1">
+                                          <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-medium bg-white text-slate-600 border border-slate-200">
+                                            {emp.employeeId || 'EMP'}
+                                          </span>
+                                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                            <CheckCircle2 className="w-2.5 h-2.5 text-emerald-600" />
+                                            Provisioned
+                                          </span>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {/* 2. Selected Products */}
+                                  <div className="space-y-1.5">
+                                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                      Selected Products
+                                    </div>
+                                    {assignedProductsList.length > 0 ? (
+                                      <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto pr-1">
+                                        {assignedProductsList.map((ap: any) => {
+                                          const prod = ap.product || ap;
+                                          const coSelectedReps = employees.filter((e: any) =>
+                                            e.assignedProducts?.some((p: any) => (p.product?.id || p.productId || p.id) === prod.id)
+                                          );
+                                          const isCoSelected = coSelectedReps.length > 1;
+                                          return (
+                                            <div
+                                              key={prod.id}
+                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-900 border border-indigo-200"
+                                            >
+                                              <Package className="w-2.5 h-2.5 text-indigo-600 shrink-0" />
+                                              <span className="truncate max-w-[95px]">{prod.name}</span>
+                                              {ap.approvalStatus === 'PENDING' && (
+                                                <span className="inline-flex items-center gap-0.5 px-1 rounded text-[8px] font-bold bg-amber-100 text-amber-800">
+                                                  PENDING
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => reviewAssignmentMutation.mutate({ id: ap.id, decision: 'APPROVED', remarks: 'Approved by Super Admin' })}
+                                                    className="ml-0.5 text-emerald-700 hover:underline"
+                                                    title="Approve assignment"
+                                                  >
+                                                    ✓
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => reviewAssignmentMutation.mutate({ id: ap.id, decision: 'REJECTED', remarks: 'Rejected by Super Admin' })}
+                                                    className="ml-0.5 text-red-700 hover:underline"
+                                                    title="Reject assignment"
+                                                  >
+                                                    ✕
+                                                  </button>
+                                                </span>
+                                              )}
+                                              {isCoSelected && (
+                                                <span className="px-1 rounded text-[8px] font-bold bg-purple-100 text-purple-700">
+                                                  {coSelectedReps.length} reps
+                                                </span>
+                                              )}
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : (
+                                      <div className="text-[11px] text-amber-600 font-medium italic flex items-center gap-1">
+                                        <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
+                                        <span>No active product selection (Min {approvalConfig.minProductSelections ?? 1} required)</span>
+                                      </div>
+                                    )}
+                                    <div className="text-[10px] text-slate-500">
+                                      Active: <strong>{assignedProductsList.length}</strong> / {approvalConfig.maxProductSelections ?? 3} (Non-Exclusive)
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEmployeeProductModalTarget(emp);
+                                        setSelectedProductIdsForEmp(
+                                          assignedProductsList.map((ap: any) => ap.product?.id || ap.productId || ap.id)
+                                        );
+                                        setProductSearchTerm('');
+                                      }}
+                                      className="text-indigo-600 hover:text-indigo-800 font-semibold underline text-[11px]"
+                                    >
+                                      Manage Products
+                                    </button>
+                                  </div>
+
+                                  {/* 3. Territory */}
+                                  <div className="space-y-1.5">
+                                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                      Territory
+                                    </div>
+                                    <div className="inline-flex items-center gap-1.5 font-bold text-slate-900 px-2 py-0.5 rounded-lg bg-white border border-slate-200">
+                                      <Globe className="w-3.5 h-3.5 text-slate-600" />
+                                      <span>{emp.territory || 'Global'}</span>
+                                    </div>
+                                  </div>
+
+                                  {/* 4. Quota */}
+                                  <div className="space-y-1.5">
+                                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                      Quota (Sales Target)
+                                    </div>
+                                    <div className="flex items-center justify-between text-xs">
+                                      <span className="font-bold text-slate-900">
+                                        {currency} {Number(monthlyQuota).toLocaleString()}
+                                      </span>
+                                      <span className="text-[10px] text-slate-500">Target / Mo</span>
+                                    </div>
+                                    <div className="w-full bg-white rounded-full h-2 overflow-hidden border border-slate-200">
+                                      <div
+                                        className={`h-full rounded-full transition-all ${
+                                          progress >= 100 ? 'bg-emerald-500' : progress >= 50 ? 'bg-teal-500' : 'bg-amber-500'
+                                        }`}
+                                        style={{ width: `${progress}%` }}
+                                      />
+                                    </div>
+                                    <div className="flex items-center justify-between text-[10px] text-slate-500">
+                                      <span>Sales: {currency} {Number(totalSales).toLocaleString()}</span>
+                                      <span className="font-bold text-slate-800">{progress}%</span>
+                                    </div>
+                                  </div>
+
+                                  {/* 5. Approval */}
+                                  <div className="space-y-1.5">
+                                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                      Approval
+                                    </div>
+                                    <div>
+                                      {isApproved ? (
+                                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                          Approved
+                                        </span>
+                                      ) : (
+                                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                                          <AlertTriangle className="w-3 h-3 text-amber-600" />
+                                          Approval Required
+                                        </span>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={updateEmployeeMutation.isPending}
+                                      onClick={() =>
+                                        updateEmployeeMutation.mutate({
+                                          id: emp.id,
+                                          data: { isApproved: !isApproved, approved: !isApproved },
+                                        })
+                                      }
+                                      className={`px-2.5 py-1 rounded text-[10px] font-bold transition-colors ${
+                                        isApproved
+                                          ? 'bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200'
+                                          : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                      }`}
+                                    >
+                                      {isApproved ? 'Revoke Approval' : 'Approve Now'}
+                                    </button>
+                                    <div className="text-[9px] text-slate-400">
+                                      {isApproved ? 'Super Admin sign-off active' : 'Awaiting Super Admin authorization'}
+                                    </div>
+                                  </div>
+
+                                  {/* 6. Configure */}
+                                  <div className="space-y-1.5 flex flex-col xl:items-end">
+                                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                      Actions
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setQuotaConfigTarget(emp);
+                                        setQuotaEditForm({
+                                          territory: emp.territory || 'India',
+                                          monthlyQuota: monthlyQuota,
+                                          currency: currency,
+                                          isApproved: isApproved,
+                                        });
+                                      }}
+                                      className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-xs font-semibold transition-colors border border-indigo-200 inline-flex items-center gap-1.5"
+                                    >
+                                      <Settings className="w-3.5 h-3.5" />
+                                      <span>Configure</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
                       );
                     })}
                   </tbody>
@@ -3511,6 +3934,8 @@ export const SuperAdminPage: React.FC = () => {
           </div>
         );
       })()}
+      {activeTab === 'warehouse-stock' && <AdminWarehouseStockTab />}
+      {activeTab === 'invoices' && <InvoicesPage />}
       {/* Finance Module container grouping Payment Policies, Commission Config, and Reports & Audit Logs */}
       {(['finance', 'payments', 'commissions', 'audit'].includes(activeTab)) && (
         <div className="space-y-4">
@@ -3528,6 +3953,13 @@ export const SuperAdminPage: React.FC = () => {
             </div>
 
             <div className="flex items-center bg-slate-100 p-1 rounded-lg border border-slate-200 text-xs">
+              <button
+                type="button"
+                onClick={() => setActiveTab('invoices')}
+                className="px-3 py-1.5 rounded-md font-semibold transition-all text-slate-600 hover:text-slate-900"
+              >
+                Invoices & Billing
+              </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('payments')}
@@ -3592,6 +4024,124 @@ export const SuperAdminPage: React.FC = () => {
           )}
         </div>
       )}
+
+      {/* In-Application Edit Configuration Modal */}
+      {editingConfig && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!updateConfigMutation.isPending) setEditingConfig(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <p className="text-[11px] font-semibold text-indigo-600 uppercase tracking-wide">
+                  {editingConfig.sectionTitle}
+                </p>
+                <h3 className="text-base font-bold text-slate-900 mt-0.5">{editingConfig.meta.label}</h3>
+              </div>
+              <button
+                type="button"
+                disabled={updateConfigMutation.isPending}
+                onClick={() => setEditingConfig(null)}
+                aria-label="Close modal"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveConfigModal} className="p-5 space-y-4">
+              {configInputError && (
+                <div className="px-3 py-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs font-medium text-rose-700">
+                  {configInputError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  {editingConfig.meta.label}
+                </label>
+
+                {editingConfig.meta.inputType === 'select' && editingConfig.meta.options ? (
+                  <select
+                    value={configInputValue}
+                    onChange={(e) => {
+                      setConfigInputValue(e.target.value);
+                      setConfigInputError(null);
+                    }}
+                    className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    {editingConfig.meta.options.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                ) : editingConfig.meta.inputType === 'boolean' ? (
+                  <div className="flex items-center justify-between p-3 rounded-lg border border-slate-200 bg-slate-50">
+                    <span className="text-sm font-medium text-slate-800">
+                      {configBoolValue ? 'Enabled' : 'Disabled'}
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={configBoolValue}
+                      onClick={() => setConfigBoolValue((prev) => !prev)}
+                      className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                        configBoolValue ? 'bg-emerald-600' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                          configBoolValue ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                ) : (
+                  <input
+                    type={editingConfig.meta.inputType === 'number' ? 'number' : 'text'}
+                    min={editingConfig.meta.min}
+                    max={editingConfig.meta.max}
+                    step={editingConfig.meta.step ?? 'any'}
+                    value={configInputValue}
+                    onChange={(e) => {
+                      setConfigInputValue(e.target.value);
+                      setConfigInputError(null);
+                    }}
+                    className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    autoFocus
+                  />
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={updateConfigMutation.isPending}
+                  onClick={() => setEditingConfig(null)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={updateConfigMutation.isPending}
+                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors disabled:opacity-50"
+                >
+                  {updateConfigMutation.isPending ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
     </div>
   );
 };

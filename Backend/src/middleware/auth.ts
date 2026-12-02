@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import prisma from '../prisma/client';
+import { hasRolePermission, hasAnyRolePermission } from '../services/rbacService';
 
 export interface AuthenticatedUser {
   id: string;
@@ -76,6 +77,38 @@ export const requireRoles = (roles: string[]) => {
       success: false,
       message: `Access forbidden for role: ${req.user.role}. Required roles: ${roles.join(', ')}`,
     });
+  };
+};
+
+export const requirePermission = (permissionKey: string) => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+    if (!req.user) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+    const allowed = await hasRolePermission(req.user.role, permissionKey);
+    if (!allowed) {
+      return res.status(403).json({
+        success: false,
+        message: `Access forbidden: role '${req.user.role}' lacks permission '${permissionKey}'.`,
+      });
+    }
+    return next();
+  };
+};
+
+export const requireAnyPermission = (permissionKeys: string[]) => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+    if (!req.user) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+    const allowed = await hasAnyRolePermission(req.user.role, permissionKeys);
+    if (!allowed) {
+      return res.status(403).json({
+        success: false,
+        message: `Access forbidden: role '${req.user.role}' lacks required permissions (${permissionKeys.join(' or ')}).`,
+      });
+    }
+    return next();
   };
 };
 

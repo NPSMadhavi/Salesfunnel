@@ -1,4 +1,4 @@
-import { Request, Response } from 'express';
+import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import prisma from '../../prisma/client';
 import { logAuditEvent } from '../../middleware/auditLogger';
@@ -8,7 +8,8 @@ import { executeWorkflowTransition } from '../../services/workflowEngine';
 /**
  * Record Proof of Delivery (POD) & Customer Acceptance
  */
-export const recordProofOfDelivery = async (req: Request, res: Response): Promise<any> => {
+export const recordProofOfDelivery = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
   const { shipmentId } = req.params;
 
   const schema = z.object({
@@ -29,6 +30,20 @@ export const recordProofOfDelivery = async (req: Request, res: Response): Promis
   });
 
   if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+
+  if (shipment.status === 'DELIVERED') {
+    return res.status(409).json({
+      success: false,
+      message: `Duplicate POD rejected: Shipment ${shipment.shipmentNumber} is already DELIVERED.`,
+    });
+  }
+
+  if (shipment.status !== 'DISPATCHED') {
+    return res.status(400).json({
+      success: false,
+      message: `Cannot record Proof of Delivery before shipment is DISPATCHED (current status: ${shipment.status}).`,
+    });
+  }
 
   // 1. Create or update Delivery Proof
   const pod = await prisma.deliveryProof.upsert({
@@ -184,4 +199,7 @@ export const recordProofOfDelivery = async (req: Request, res: Response): Promis
     message: 'Proof of Delivery recorded successfully',
     data: pod,
   });
+  } catch (error) {
+    next(error);
+  }
 };

@@ -1,7 +1,9 @@
-import { Request, Response } from 'express';
+import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import prisma from '../../prisma/client';
 import { logAuditEvent } from '../../middleware/auditLogger';
+import { notifyRole } from '../../services/notificationService';
+import { applyGrnToInventory, getInventoryPolicy } from '../../services/inventoryGovernanceService';
 
 /**
  * Check and create/update shortage Purchase Requests for a specific released order.
@@ -100,11 +102,27 @@ export const syncShortagesForAllReleasedOrders = async (actorId = 'SYSTEM'): Pro
   }
 };
 
-export const getSuppliers = async (req: Request, res: Response): Promise<any> => {
-  const suppliers = await prisma.supplier.findMany({
-    orderBy: { supplierName: 'asc' },
-  });
-  return res.json({ success: true, count: suppliers.length, data: suppliers });
+export const getSuppliers = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const suppliers = await prisma.supplier.findMany({
+      where: {
+        status: 'ACTIVE',
+        approvalStatus: 'APPROVED',
+      },
+      include: {
+        products: {
+          where: { isActive: true },
+          include: {
+            product: { select: { id: true, name: true, sku: true, uom: true, basePrice: true } },
+          },
+        },
+      },
+      orderBy: { supplierName: 'asc' },
+    });
+    return res.json({ success: true, count: suppliers.length, data: suppliers });
+  } catch (error) {
+    next(error);
+  }
 };
 
 export const getPurchaseRequests = async (req: Request, res: Response): Promise<any> => {
@@ -214,67 +232,158 @@ export const getPurchaseOrders = async (req: Request, res: Response): Promise<an
 /**
  * Create Purchase Order against a Purchase Request
  */
-export const createPurchaseOrder = async (req: Request, res: Response): Promise<any> => {
-  const schema = z.object({
-    purchaseRequestId: z.string().optional(),
-    supplierId: z.string().min(1, 'Supplier is required'),
-    productId: z.string().min(1, 'Product is required'),
-    quantity: z.number().positive(),
-    unitPrice: z.number().positive(),
-    taxRate: z.number().default(9),
-    expectedDeliveryDate: z.string().optional(),
-  });
-
-  const validated = schema.parse(req.body);
-
-  const poNumber = `PO-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-  const subtotal = validated.quantity * validated.unitPrice;
-  const taxAmount = subtotal * (validated.taxRate / 100);
-  const totalAmount = subtotal + taxAmount;
-
-  const po = await prisma.purchaseOrder.create({
-    data: {
-      poNumber,
-      supplierId: validated.supplierId,
-      purchaseRequestId: validated.purchaseRequestId || null,
-      subtotal,
-      taxAmount,
-      totalAmount,
-      expectedDeliveryDate: validated.expectedDeliveryDate ? new Date(validated.expectedDeliveryDate) : null,
-      status: 'APPROVED',
-      createdById: req.user?.id || 'SYSTEM',
-      lines: {
-        create: [
-          {
-            productId: validated.productId,
-            quantity: validated.quantity,
-            unitPrice: validated.unitPrice,
-            taxRate: validated.taxRate,
-            lineTotal: totalAmount,
-          },
-        ],
-      },
-    },
-    include: { lines: true, supplier: true },
-  });
-
-  if (validated.purchaseRequestId) {
-    await prisma.purchaseRequest.update({
-      where: { id: validated.purchaseRequestId },
-      data: { status: 'PO_CREATED' },
+export const createPurchaseOrder = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const schema = z.object({
+      purchaseRequestId: z.string().optional(),
+      supplierId: z.string().min(1, 'Supplier is required'),
+      productId: z.string().min(1, 'Product is required'),
+      quantity: z.coerce.number().positive(),
+      unitPrice: z.coerce.number().positive(),
+      taxRate: z.coerce.number().default(9),
+      expectedDeliveryDate: z.string().optional(),
     });
+
+    const validated = schema.parse(req.body);
+
+    const supplier = await prisma.supplier.findUnique({
+      where: { id: validated.supplierId },
+      include: { products: { where: { isActive: true } } },
+    });
+
+    if (!supplier) {
+      return res.status(404).json({ success: false, message: 'Selected supplier not found' });
+    }
+    if (supplier.status !== 'ACTIVE' || supplier.approvalStatus !== 'APPROVED') {
+      return res.status(400).json({
+        success: false,
+        message: 'Only Approved and Active suppliers can be used for new Purchase Orders.',
+      });
+    }
+    if (supplier.products.length > 0 && !supplier.products.some((sp) => sp.productId === validated.productId)) {
+      return res.status(400).json({
+        success: false,
+        message: `Supplier '${supplier.supplierName}' is not configured to supply the selected product.`,
+      });
+    }
+
+    const subtotal = Math.round(validated.quantity * validated.unitPrice * 100) / 100;
+    const taxAmount = Math.round(subtotal * (validated.taxRate / 100) * 100) / 100;
+    const totalAmount = Math.round((subtotal + taxAmount) * 100) / 100;
+    const configuredProduct = supplier.products.find((sp: any) => sp.productId === validated.productId);
+    const configuredPrice = configuredProduct?.unitPrice != null ? Number(configuredProduct.unitPrice) : null;
+    const isManualOverride = configuredPrice !== null && Math.abs(configuredPrice - validated.unitPrice) > 0.01;
+    const policy = await getInventoryPolicy();
+    const needsApproval = policy.requirePoApproval && totalAmount >= policy.poApprovalThreshold && req.user?.role !== 'SUPER_ADMIN';
+    const initialStatus = needsApproval ? 'PENDING_APPROVAL' : 'APPROVED';
+
+    const poNumber = `PO-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const po = await prisma.purchaseOrder.create({
+      data: {
+        poNumber,
+        supplierId: validated.supplierId,
+        purchaseRequestId: validated.purchaseRequestId || null,
+        subtotal,
+        taxAmount,
+        totalAmount,
+        expectedDeliveryDate: validated.expectedDeliveryDate ? new Date(validated.expectedDeliveryDate) : null,
+        status: initialStatus,
+        createdById: req.user?.id || 'SYSTEM',
+        lines: {
+          create: [
+            {
+              productId: validated.productId,
+              quantity: validated.quantity,
+              unitPrice: validated.unitPrice,
+              taxRate: validated.taxRate,
+              lineTotal: totalAmount,
+            },
+          ],
+        },
+      },
+      include: { lines: true, supplier: true },
+    });
+
+    if (validated.purchaseRequestId) {
+      await prisma.purchaseRequest.update({
+        where: { id: validated.purchaseRequestId },
+        data: { status: 'PO_CREATED' },
+      });
+    }
+
+    await logAuditEvent({
+      userId: req.user?.id || 'SYSTEM',
+      userRole: req.user?.role || 'SYSTEM',
+      action: isManualOverride ? 'CREATE_PURCHASE_ORDER_PRICE_OVERRIDE' : 'CREATE_PURCHASE_ORDER',
+      entity: 'PurchaseOrder',
+      entityId: po.id,
+      newState: {
+        poNumber,
+        supplierId: validated.supplierId,
+        totalAmount,
+        status: initialStatus,
+        priceSource: configuredPrice !== null ? (isManualOverride ? 'MANUAL_OVERRIDE' : 'SUPPLIER_MASTER') : 'MANUAL',
+        configuredPrice,
+        enteredPrice: validated.unitPrice,
+      },
+    });
+
+    return res.status(201).json({
+      success: true,
+      message:
+        initialStatus === 'APPROVED'
+          ? 'Purchase Order created and approved'
+          : 'Purchase Order created and submitted for approval',
+      data: po,
+    });
+  } catch (error) {
+    next(error);
   }
+};
 
-  await logAuditEvent({
-    userId: req.user?.id || 'SYSTEM',
-    userRole: req.user?.role || 'SYSTEM',
-    action: 'CREATE_PURCHASE_ORDER',
-    entity: 'PurchaseOrder',
-    entityId: po.id,
-    newState: { poNumber, supplierId: validated.supplierId, totalAmount, purchaseRequestId: validated.purchaseRequestId },
-  });
+export const approvePurchaseOrder = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const { id } = req.params;
+    const { decision, remarks } = z
+      .object({
+        decision: z.enum(['APPROVED', 'CANCELLED']).default('APPROVED'),
+        remarks: z.string().optional(),
+      })
+      .parse(req.body || {});
 
-  return res.status(201).json({ success: true, message: 'Purchase Order created and approved', data: po });
+    const po = await prisma.purchaseOrder.findUnique({ where: { id } });
+    if (!po) return res.status(404).json({ success: false, message: 'Purchase Order not found' });
+    if (po.status !== 'PENDING_APPROVAL') {
+      return res.status(400).json({ success: false, message: `Purchase Order is in '${po.status}' status and cannot be reviewed.` });
+    }
+    if (po.createdById === req.user?.id && req.user?.role !== 'SUPER_ADMIN') {
+      return res.status(403).json({
+        success: false,
+        message: 'Separation of duties violation: Purchase Order creator cannot self-approve.',
+      });
+    }
+
+    const updated = await prisma.purchaseOrder.update({
+      where: { id },
+      data: { status: decision },
+      include: { supplier: true, lines: { include: { product: true } } },
+    });
+
+    await logAuditEvent({
+      userId: req.user?.id || 'SYSTEM',
+      userRole: req.user?.role || 'SYSTEM',
+      action: decision === 'APPROVED' ? 'APPROVE_PURCHASE_ORDER' : 'REJECT_PURCHASE_ORDER',
+      entity: 'PurchaseOrder',
+      entityId: id,
+      previousState: { status: po.status },
+      newState: { status: decision, remarks: remarks || null },
+    });
+
+    return res.json({ success: true, message: `Purchase Order ${decision === 'APPROVED' ? 'approved' : 'cancelled'}`, data: updated });
+  } catch (error) {
+    next(error);
+  }
 };
 
 /**
@@ -286,115 +395,122 @@ export const createPurchaseOrder = async (req: Request, res: Response): Promise<
  * 4. Updates Purchase Order to FULLY_RECEIVED.
  * 5. Updates linked Purchase Request to FULFILLED.
  */
-export const recordGoodsReceipt = async (req: Request, res: Response): Promise<any> => {
-  const schema = z.object({
-    purchaseOrderId: z.string().min(1),
-    warehouseId: z.string().min(1),
-    notes: z.string().optional(),
-  });
-
-  const { purchaseOrderId, warehouseId, notes } = schema.parse(req.body);
-
-  const po = await prisma.purchaseOrder.findUnique({
-    where: { id: purchaseOrderId },
-    include: { lines: true, purchaseRequest: true },
-  });
-
-  if (!po) return res.status(404).json({ success: false, message: 'Purchase Order not found' });
-
-  const warehouse = await prisma.warehouse.findUnique({ where: { id: warehouseId } });
-  if (!warehouse) return res.status(404).json({ success: false, message: 'Warehouse not found' });
-
-  const grnNumber = `GRN-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-  const grn = await prisma.$transaction(async (tx: any) => {
-    // 1. Create Goods Receipt
-    const newGrn = await tx.goodsReceipt.create({
-      data: {
-        grnNumber,
-        purchaseOrderId: po.id,
-        warehouseId,
-        receivedBy: req.user?.name || 'Logistics Officer',
-        notes: notes || `Goods received and inspected in sound condition at ${warehouse.name}`,
-      },
+export const recordGoodsReceipt = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const schema = z.object({
+      purchaseOrderId: z.string().min(1),
+      warehouseId: z.string().min(1),
+      receivedQuantity: z.coerce.number().positive().optional(),
+      rejectedQuantity: z.coerce.number().min(0).optional().default(0),
+      inspectionNotes: z.string().optional(),
+      notes: z.string().optional(),
     });
 
-    // 2. Increment warehouse stock & update PO lines
-    for (const line of po.lines) {
-      const existing = await tx.inventory.findUnique({
-        where: { warehouseId_productId: { warehouseId, productId: line.productId } },
+    const { purchaseOrderId, warehouseId, receivedQuantity, rejectedQuantity, inspectionNotes, notes } = schema.parse(req.body);
+
+    const po = await prisma.purchaseOrder.findUnique({
+      where: { id: purchaseOrderId },
+      include: { lines: true, purchaseRequest: true, goodsReceipts: true },
+    });
+
+    if (!po) return res.status(404).json({ success: false, message: 'Purchase Order not found' });
+
+    const hasActiveGrn = po.goodsReceipts.some((g: any) => g.status !== 'REJECTED');
+    if (po.status === 'FULLY_RECEIVED' || hasActiveGrn) {
+      return res.status(409).json({
+        success: false,
+        message: `Duplicate GRN rejected: Purchase Order ${po.poNumber} already has an active/received GRN.`,
+      });
+    }
+
+    if (!['APPROVED', 'SENT_TO_SUPPLIER', 'PARTIALLY_RECEIVED'].includes(po.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot record GRN for Purchase Order in '${po.status}' status. Approval is required first.`,
+      });
+    }
+
+    const warehouse = await prisma.warehouse.findUnique({ where: { id: warehouseId } });
+    if (!warehouse) return res.status(404).json({ success: false, message: 'Warehouse not found' });
+    if (!warehouse.isActive) {
+      return res.status(400).json({
+        success: false,
+        message: `Warehouse '${warehouse.name}' is inactive and cannot receive goods.`,
+      });
+    }
+
+    const policy = await getInventoryPolicy();
+    const requiresGrnApproval = policy.requireGrnApproval && req.user?.role !== 'SUPER_ADMIN';
+    const totalOrderedQty = po.lines.reduce((s: number, l: any) => s + Number(l.quantity), 0);
+    const effectiveReceivedQty = receivedQuantity !== undefined ? receivedQuantity : totalOrderedQty;
+    const grnNumber = `GRN-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const grn = await prisma.$transaction(async (tx: any) => {
+      const newGrn = await tx.goodsReceipt.create({
+        data: {
+          grnNumber,
+          purchaseOrderId: po.id,
+          warehouseId,
+          receivedBy: req.user?.name || 'Logistics Officer',
+          receivedQuantity: effectiveReceivedQty,
+          rejectedQuantity: rejectedQuantity || 0,
+          inspectionNotes: inspectionNotes || null,
+          status: requiresGrnApproval ? 'PENDING_APPROVAL' : 'APPROVED',
+          approvedById: requiresGrnApproval ? null : req.user?.id || 'SYSTEM',
+          approvedAt: requiresGrnApproval ? null : new Date(),
+          notes: notes || `Goods received and inspected in sound condition at ${warehouse.name}`,
+        },
       });
 
-      if (existing) {
-        await tx.inventory.update({
-          where: { warehouseId_productId: { warehouseId, productId: line.productId } },
-          data: {
-            availableQuantity: Number(existing.availableQuantity) + Number(line.quantity),
-          },
-        });
-      } else {
-        await tx.inventory.create({
-          data: {
-            warehouseId,
-            productId: line.productId,
-            availableQuantity: line.quantity,
-            reservedQuantity: 0,
-            allocatedQuantity: 0,
-            incomingQuantity: 0,
-          },
+      if (!requiresGrnApproval) {
+        await applyGrnToInventory(tx, {
+          grnId: newGrn.id,
+          grnNumber,
+          po,
+          warehouseId,
+          warehouseName: warehouse.name,
+          actorId: req.user?.id || 'SYSTEM',
+          receivedQuantity: effectiveReceivedQty,
         });
       }
 
-      // Update receivedQuantity on PO line
-      await tx.purchaseOrderLine.update({
-        where: { id: line.id },
-        data: { receivedQuantity: line.quantity },
-      });
-
-      // Record stock ledger INWARD movement
-      await tx.inventoryMovement.create({
-        data: {
-          warehouseId,
-          productId: line.productId,
-          movementType: 'INWARD',
-          quantity: line.quantity,
-          referenceType: 'PURCHASE_RECEIPT',
-          referenceId: newGrn.id,
-          performedBy: req.user?.id || 'SYSTEM',
-          notes: `Received via GRN ${grnNumber} from PO ${po.poNumber}`,
-        },
-      });
-    }
-
-    // 3. Update PO status to FULLY_RECEIVED
-    await tx.purchaseOrder.update({
-      where: { id: po.id },
-      data: { status: 'FULLY_RECEIVED' },
+      return newGrn;
     });
 
-    // 4. Update linked Purchase Request to FULFILLED
-    if (po.purchaseRequestId) {
-      await tx.purchaseRequest.update({
-        where: { id: po.purchaseRequestId },
-        data: { status: 'FULFILLED' },
-      });
+    await logAuditEvent({
+      userId: req.user?.id || 'SYSTEM',
+      userRole: req.user?.role || 'SYSTEM',
+      action: requiresGrnApproval ? 'SUBMIT_GRN_FOR_APPROVAL' : 'RECORD_GOODS_RECEIPT',
+      entity: 'GoodsReceipt',
+      entityId: grn.id,
+      newState: {
+        grnNumber,
+        purchaseOrderId: po.id,
+        warehouseId,
+        receivedQuantity: effectiveReceivedQty,
+        rejectedQuantity: rejectedQuantity || 0,
+        status: grn.status,
+      },
+    });
+
+    if (requiresGrnApproval) {
+      await notifyRole(
+        'SUPER_ADMIN',
+        'GRN Approval Required',
+        `${req.user?.name || 'User'} submitted ${grnNumber} for PO ${po.poNumber} (${effectiveReceivedQty} units) awaiting Super Admin approval.`,
+        'GOODS_RECEIPT',
+        grn.id
+      ).catch(() => {});
     }
 
-    return newGrn;
-  });
-
-  await logAuditEvent({
-    userId: req.user?.id || 'SYSTEM',
-    userRole: req.user?.role || 'SYSTEM',
-    action: 'RECORD_GOODS_RECEIPT',
-    entity: 'GoodsReceipt',
-    entityId: grn.id,
-    newState: { grnNumber, purchaseOrderId: po.id, warehouseId },
-  });
-
-  return res.json({
-    success: true,
-    message: `GRN ${grnNumber} recorded. Warehouse inventory updated successfully.`,
-    data: grn,
-  });
+    return res.json({
+      success: true,
+      message: requiresGrnApproval
+        ? `GRN ${grnNumber} submitted for Super Admin approval. Inventory will update upon approval.`
+        : `GRN ${grnNumber} recorded. Warehouse inventory updated successfully.`,
+      data: grn,
+    });
+  } catch (error) {
+    next(error);
+  }
 };

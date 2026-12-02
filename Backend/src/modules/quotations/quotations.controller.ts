@@ -1,4 +1,4 @@
-import { Request, Response } from 'express';
+import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import fs from 'fs';
 import path from 'path';
@@ -6,13 +6,16 @@ import prisma from '../../prisma/client';
 import { logAuditEvent } from '../../middleware/auditLogger';
 import { createNotification } from '../../services/notificationService';
 import { generateQuotationPDF } from '../../services/pdfService';
+import { getCompanyConfig } from '../../services/companyConfigService';
+import { calculateDocumentFinancials } from '../../services/financialCalculationService';
 
 const quotationItemSchema = z.object({
   productId: z.string().min(1, 'Product is required'),
   quantity: z.number().positive('Quantity must be greater than 0'),
   unitPrice: z.number().positive('Unit price must be positive'),
   discountPercent: z.number().min(0).max(100).default(0.0),
-  taxRate: z.number().min(0).default(9.0),
+  discountAmount: z.number().min(0).optional(),
+  taxRate: z.number().min(0).optional(),
 });
 
 const quotationSchema = z.object({
@@ -22,7 +25,8 @@ const quotationSchema = z.object({
   validUntil: z.string().min(1, 'Valid until date is required'),
   paymentTerms: z.string().default('Net 30 Days'),
   deliveryTerms: z.string().default('FOB Destination'),
-  currency: z.string().default('SGD'),
+  currency: z.string().optional(),
+  discountAmount: z.number().min(0).optional(),
   notes: z.string().optional().nullable(),
   items: z.array(quotationItemSchema).min(1, 'At least 1 product line is required'),
 });
@@ -48,7 +52,20 @@ export const getQuotations = async (req: Request, res: Response): Promise<any> =
   const quotations = await prisma.quotation.findMany({
     where,
     include: {
-      customer: { select: { id: true, companyName: true, customerNumber: true, primaryEmail: true } },
+      customer: {
+        select: {
+          id: true,
+          companyName: true,
+          customerNumber: true,
+          primaryEmail: true,
+          billingAddress: true,
+          shippingAddress: true,
+          city: true,
+          state: true,
+          postalCode: true,
+          country: true,
+        },
+      },
       createdBy: { select: { id: true, name: true, email: true } },
       items: { include: { product: true } },
     },
@@ -82,7 +99,8 @@ export const getQuotationById = async (req: Request, res: Response): Promise<any
   return res.json({ success: true, data: quotation });
 };
 
-export const createQuotation = async (req: Request, res: Response): Promise<any> => {
+export const createQuotation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
   if (!req.user) return res.status(401).json({ success: false, message: 'Unauthorized' });
   const validated = quotationSchema.parse(req.body);
 
@@ -105,41 +123,54 @@ export const createQuotation = async (req: Request, res: Response): Promise<any>
     }
   }
 
-  // Calculate totals on backend
-  let subtotal = 0;
-  let totalDiscount = 0;
-  let totalTax = 0;
+  // Calculate totals on backend using centralized decimal-safe calculation service
+  const company = await getCompanyConfig();
+  const activeCurrency = validated.currency || company.defaultCurrency;
+  const defaultGstRate = Number(company.gstRate);
 
-  const preparedItems = [];
-  for (const item of validated.items) {
-    const product = await prisma.product.findUnique({ where: { id: item.productId } });
-    if (!product) throw new Error(`Product ${item.productId} not found`);
+  const products = await Promise.all(
+    validated.items.map(async (item) => {
+      const product = await prisma.product.findUnique({ where: { id: item.productId } });
+      if (!product) throw new Error(`Product ${item.productId} not found`);
+      return product;
+    })
+  );
 
-    const lineGross = item.quantity * item.unitPrice;
-    const discountAmount = lineGross * (item.discountPercent / 100);
-    const lineAfterDiscount = lineGross - discountAmount;
-    const taxAmount = lineAfterDiscount * (item.taxRate / 100);
-    const lineTotal = lineAfterDiscount + taxAmount;
-
-    subtotal += lineGross;
-    totalDiscount += discountAmount;
-    totalTax += taxAmount;
-
-    preparedItems.push({
-      productId: product.id,
-      sku: product.sku,
+  const calc = calculateDocumentFinancials(
+    validated.items.map((item) => ({
       quantity: item.quantity,
-      uom: product.uom,
       unitPrice: item.unitPrice,
       discountPercent: item.discountPercent,
-      discountAmount,
-      taxRate: item.taxRate,
-      taxAmount,
-      lineTotal,
-    });
-  }
+      discountAmount: item.discountAmount,
+      taxRate: item.taxRate !== undefined ? item.taxRate : defaultGstRate,
+    })),
+    {
+      defaultTaxRate: defaultGstRate,
+      fixedDiscountAmount: validated.discountAmount,
+    }
+  );
 
-  const grandTotal = subtotal - totalDiscount + totalTax;
+  const subtotal = calc.subtotal;
+  const totalDiscount = calc.totalDiscount;
+  const totalTax = calc.taxAmount;
+  const grandTotal = calc.grandTotal;
+
+  const preparedItems = validated.items.map((item, idx) => {
+    const product = products[idx];
+    const lineCalc = calc.lines[idx];
+    return {
+      productId: product.id,
+      sku: product.sku,
+      quantity: lineCalc.quantity,
+      uom: product.uom,
+      unitPrice: lineCalc.unitPrice,
+      discountPercent: lineCalc.discountPercent,
+      discountAmount: lineCalc.discountAmount,
+      taxRate: lineCalc.taxRate,
+      taxAmount: lineCalc.taxAmount,
+      lineTotal: lineCalc.lineTotal,
+    };
+  });
   const quotationNumber = `QUOT-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
   const quotation = await prisma.quotation.create({
@@ -155,7 +186,7 @@ export const createQuotation = async (req: Request, res: Response): Promise<any>
       discountAmount: totalDiscount,
       taxAmount: totalTax,
       totalAmount: grandTotal,
-      currency: validated.currency,
+      currency: activeCurrency,
       notes: validated.notes || null,
       status: 'DRAFT',
       revisionNumber: 1,
@@ -171,6 +202,7 @@ export const createQuotation = async (req: Request, res: Response): Promise<any>
   try {
     const pdfUrl = await generateQuotationPDF(quotation);
     await prisma.quotation.update({ where: { id: quotation.id }, data: { pdfUrl } });
+    (quotation as any).pdfUrl = pdfUrl;
   } catch (err) {
     console.error('PDF generation warning:', err);
   }
@@ -196,6 +228,16 @@ export const createQuotation = async (req: Request, res: Response): Promise<any>
   });
 
   return res.status(201).json({ success: true, message: 'Quotation created successfully', data: quotation });
+  } catch (err: any) {
+    if (err?.name === 'ZodError') {
+      return res.status(400).json({
+        success: false,
+        message: err.errors?.[0]?.message || 'Invalid quotation input',
+        errors: err.errors,
+      });
+    }
+    return next(err);
+  }
 };
 
 export const acceptQuotation = async (req: Request, res: Response): Promise<any> => {
@@ -270,4 +312,147 @@ export const downloadQuotationPDF = async (req: Request, res: Response): Promise
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
   return res.download(filePath, fileName);
+};
+
+export const updateQuotation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    if (!req.user) return res.status(401).json({ success: false, message: 'Unauthorized' });
+    const { id } = req.params;
+
+    const existing = await prisma.quotation.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ success: false, message: 'Quotation not found' });
+
+    if (req.user.role === 'SALES_EMPLOYEE' && existing.createdById !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'Access denied to edit this quotation' });
+    }
+
+    const validated = quotationSchema.parse(req.body);
+
+    const company = await getCompanyConfig();
+    const defaultGstRate = Number(company.gstRate);
+
+    const products: any[] = [];
+    for (const item of validated.items) {
+      const prod = await prisma.product.findUnique({ where: { id: item.productId } });
+      if (!prod) return res.status(400).json({ success: false, message: `Product ${item.productId} not found` });
+      products.push(prod);
+    }
+
+    const calc = calculateDocumentFinancials(
+      validated.items.map((item) => ({
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        discountPercent: item.discountPercent,
+        discountAmount: item.discountAmount,
+        taxRate: item.taxRate !== undefined ? item.taxRate : defaultGstRate,
+      })),
+      {
+        defaultTaxRate: defaultGstRate,
+        fixedDiscountAmount: validated.discountAmount,
+      }
+    );
+
+    const subtotal = calc.subtotal;
+    const totalDiscount = calc.totalDiscount;
+    const totalTax = calc.taxAmount;
+    const grandTotal = calc.grandTotal;
+    const preparedItems: any[] = validated.items.map((item, idx) => {
+      const prod = products[idx];
+      const lineCalc = calc.lines[idx];
+      return {
+        productId: prod.id,
+        sku: prod.sku,
+        quantity: lineCalc.quantity,
+        uom: prod.uom,
+        unitPrice: lineCalc.unitPrice,
+        discountPercent: lineCalc.discountPercent,
+        discountAmount: lineCalc.discountAmount,
+        taxRate: lineCalc.taxRate,
+        taxAmount: lineCalc.taxAmount,
+        lineTotal: lineCalc.lineTotal,
+      };
+    });
+
+    const updated = await prisma.$transaction(async (tx: any) => {
+      await tx.quotationItem.deleteMany({ where: { quotationId: id } });
+      return tx.quotation.update({
+        where: { id },
+        data: {
+          customerId: validated.customerId,
+          validUntil: new Date(validated.validUntil),
+          paymentTerms: validated.paymentTerms,
+          deliveryTerms: validated.deliveryTerms,
+          notes: validated.notes || null,
+          subtotal,
+          discountAmount: totalDiscount,
+          taxAmount: totalTax,
+          totalAmount: grandTotal,
+          revisionNumber: (existing.revisionNumber || 1) + 1,
+          items: { create: preparedItems },
+        },
+        include: { items: { include: { product: true } }, customer: true },
+      });
+    });
+
+    try {
+      const pdfUrl = await generateQuotationPDF(updated);
+      await prisma.quotation.update({ where: { id }, data: { pdfUrl } });
+      (updated as any).pdfUrl = pdfUrl;
+    } catch (err) {
+      console.error('PDF update warning:', err);
+    }
+
+    await logAuditEvent({
+      userId: req.user.id,
+      userRole: req.user.role,
+      action: 'UPDATE_QUOTATION',
+      entity: 'Quotation',
+      entityId: id,
+      newState: { totalAmount: grandTotal, revisionNumber: updated.revisionNumber },
+    });
+
+    return res.json({ success: true, message: 'Quotation updated successfully', data: updated });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const deleteQuotation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    if (!req.user) return res.status(401).json({ success: false, message: 'Unauthorized' });
+    const { id } = req.params;
+
+    const existing = await prisma.quotation.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ success: false, message: 'Quotation not found' });
+
+    if (req.user.role === 'SALES_EMPLOYEE' && existing.createdById !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'Access denied to delete this quotation' });
+    }
+
+    const linkedOrder = await prisma.salesOrder.findFirst({ where: { quotationId: id } });
+    if (linkedOrder) {
+      return res.status(409).json({
+        success: false,
+        message: `Cannot delete quotation ${existing.quotationNumber}: it is linked to Sales Order ${linkedOrder.orderNumber}.`,
+      });
+    }
+
+    await prisma.$transaction(async (tx: any) => {
+      await tx.quotationItem.deleteMany({ where: { quotationId: id } });
+      await tx.quotation.delete({ where: { id } });
+    });
+
+    await logAuditEvent({
+      userId: req.user.id,
+      userRole: req.user.role,
+      action: 'DELETE_QUOTATION',
+      entity: 'Quotation',
+      entityId: id,
+      previousState: { quotationNumber: existing.quotationNumber },
+    });
+
+    return res.json({ success: true, message: `Quotation ${existing.quotationNumber} deleted` });
+  } catch (error) {
+    next(error);
+  }
 };
